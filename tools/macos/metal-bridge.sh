@@ -1231,8 +1231,18 @@ static CGSize fit_layer(void)
 static os_unfair_lock mouse_lock = OS_UNFAIR_LOCK_INIT;
 static double mouse_dx, mouse_dy, mouse_scroll_y;
 static uint32_t mouse_held, mouse_pressed;
-static int mouse_captured, mouse_cursor_hidden, mouse_monitor_installed;
+static _Atomic int mouse_captured, mouse_monitor_installed;
+static int mouse_cursor_hidden;
 static __weak NSWindow *mouse_window;
+static _Atomic int mouse_blocked;
+static _Atomic int fps_overlay_override = -1;
+static int fps_overlay_enabled(void);
+
+static uint32_t other_mouse_mask(NSEvent *event)
+{
+    NSInteger button = event.buttonNumber;
+    return button >= 2 && button <= 4 ? 1u << button : 0;
+}
 
 static int mouse_pad_enabled(void)
 {
@@ -1305,7 +1315,6 @@ static void install_mouse_monitor_main(void)
         | NSEventMaskScrollWheel
         | NSEventMaskKeyDown;
     [NSEvent addLocalMonitorForEventsMatchingMask:mask handler:^NSEvent *(NSEvent *event) {
-        if (!mouse_pad_enabled()) return event;
         NSWindow *gw = mouse_window;
         if (!gw && metal_view) {
             NSView *v = (__bridge NSView *)metal_view;
@@ -1317,9 +1326,15 @@ static void install_mouse_monitor_main(void)
         NSEventType type = event.type;
         if (type == NSEventTypeKeyDown) {
             unsigned short kc = event.keyCode;
-            if (kc == 53 && (event.modifierFlags & NSEventModifierFlagOption)) { // Option+Esc releases capture (plain Esc opens pause menu)
+            if (gw && gw.isKeyWindow && NSApp.isActive && !event.isARepeat) {
+                if (kc == 101) { // F9 toggles the Metal performance HUD.
+                    atomic_store(&fps_overlay_override, !fps_overlay_enabled());
+                }
+            }
+            if (!mouse_pad_enabled() || atomic_load(&mouse_blocked)) return event;
+            if (kc == 109 || (kc == 53 && (event.modifierFlags & NSEventModifierFlagOption))) {
                 if (mouse_captured) set_mouse_captured_main(0);
-            } else if (kc == 100) { // F8 toggles capture
+            } else if (kc == 100 && !event.isARepeat) { // F8 toggles capture
                 if (mouse_captured) {
                     set_mouse_captured_main(0);
                 } else if (gw && gw.isKeyWindow && NSApp.isActive) {
@@ -1328,6 +1343,7 @@ static void install_mouse_monitor_main(void)
             }
             return event;
         }
+        if (!mouse_pad_enabled() || atomic_load(&mouse_blocked)) return event;
         if (type == NSEventTypeLeftMouseUp) {
             os_unfair_lock_lock(&mouse_lock);
             mouse_held &= ~1u;
@@ -1342,7 +1358,7 @@ static void install_mouse_monitor_main(void)
         }
         if (type == NSEventTypeOtherMouseUp) {
             os_unfair_lock_lock(&mouse_lock);
-            mouse_held &= ~4u;
+            mouse_held &= ~other_mouse_mask(event);
             os_unfair_lock_unlock(&mouse_lock);
             return event;
         }
@@ -1373,8 +1389,9 @@ static void install_mouse_monitor_main(void)
         if (type == NSEventTypeOtherMouseDown) {
             if (mouse_captured) {
                 os_unfair_lock_lock(&mouse_lock);
-                mouse_held |= 4u;
-                mouse_pressed |= 4u;
+                uint32_t mask = other_mouse_mask(event);
+                mouse_held |= mask;
+                mouse_pressed |= mask;
                 os_unfair_lock_unlock(&mouse_lock);
             }
             return event;
@@ -1579,10 +1596,14 @@ static NSString *const PRESENT_SOURCE = @
 
 static int fps_overlay_enabled(void)
 {
-    static int on = -1;
+    int override = atomic_load(&fps_overlay_override);
+    if (override >= 0) return override;
+    static _Atomic int default_on = -1;
+    int on = atomic_load(&default_on);
     if (on < 0) {
         const char *e = getenv("MACBOX_METAL_FPS_OVERLAY");
         on = (!e || strcmp(e, "0") != 0) ? 1 : 0;
+        atomic_store(&default_on, on);
     }
     return on;
 }
@@ -6988,10 +7009,13 @@ static NTSTATUS archive_stats(void *p)
 
 // 18: polls accumulated native AppKit relative mouse motion, scroll wheel,
 // and latched mouse buttons (LMB=bit0, RMB=bit1).
-struct poll_mouse_args { double dx, dy, scroll_y; u64 buttons, captured, ok; };
+struct poll_mouse_args { double dx, dy, scroll_y; u64 buttons, captured, ok, blocked; };
 static NTSTATUS poll_mouse(void *p)
 {
     struct poll_mouse_args *a = p;
+    if (atomic_exchange(&mouse_blocked, a->blocked != 0) == 0 && a->blocked) {
+        dispatch_async(dispatch_get_main_queue(), ^{ set_mouse_captured_main(0); });
+    }
     os_unfair_lock_lock(&mouse_lock);
     a->dx = mouse_dx;
     a->dy = mouse_dy;

@@ -13,7 +13,7 @@ use std::ffi::c_void;
 use std::ops::Deref;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
@@ -25,6 +25,24 @@ use crate::{HleExport, HleModule};
 // macOS port: input switches of our own (`MACBOX_INPUT_*`), off by default.
 #[path = "gameinput_mac.rs"]
 mod mac;
+#[path = "gameinput_controls.rs"]
+mod controls;
+#[cfg(windows)]
+#[path = "gameinput_controls_ui.rs"]
+mod controls_ui;
+#[cfg(windows)]
+#[path = "gameinput_raw_mouse.rs"]
+mod raw_mouse;
+#[cfg(any(windows, test))]
+#[path = "gameinput_prompts/mod.rs"]
+mod prompts;
+#[cfg(windows)]
+pub(in crate::modules) use raw_mouse::{raw_mouse_message, register_raw_mouse};
+#[cfg(any(windows, test))]
+#[path = "gameinput_vehicle.rs"]
+mod vehicle;
+#[cfg(windows)]
+pub use vehicle::configure_vehicle_controls;
 /// A `MACBOX_KEYS` key: a letter, a digit, or `Enter`, `Esc`, `Tab`, `Back`,
 /// `Up`, `Down`, `Left`, `Right` (the stand-in pad's table maps them to
 /// buttons).
@@ -109,6 +127,7 @@ const FALLBACK_BUTTONS: [(u8, u32); 16] = [
 /// `F`=Y (enter vehicle), `R`/Backspace=B (reload/cancel), `Tab`=LB (weapon wheel),
 /// `Q`/`E`=RB (cover/interact), `LCtrl`/`C`=L3 (crouch/horn), `Z`/MMB=R3 (look behind),
 /// `V`=View (camera), `Esc`/`P`=Menu (pause), Arrows=D-Pad, LMB=RT, RMB=LT.
+/// With a matching local driving profile, W=RT and S=LT in the driver’s seat.
 const PC_BUTTONS: [(u8, u32); 20] = [
     (0x1B, MENU),           // Esc -> Pause
     (b'P', MENU),           // P -> Pause
@@ -208,11 +227,50 @@ trait Source: Send {
         Vec::new()
     }
     /// Virtual-gamepad input from the host mouse (right stick look + triggers).
-    fn mouse_pad(&mut self) -> PadState {
-        PadState::default()
+    fn mouse_pad(&mut self) -> MouseInput {
+        MouseInput::default()
+    }
+    fn seat(&mut self) -> Seat {
+        Seat::Regular
+    }
+    fn controls(&mut self) -> Option<Arc<controls::Controls>> {
+        None
     }
     /// Motor speeds: low frequency (left), high frequency (right).
     fn rumble(&mut self, slot: usize, low: u16, high: u16);
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct MouseInput {
+    pad: PadState,
+    buttons: u32,
+    dx: f64,
+    dy: f64,
+    captured: bool,
+}
+
+impl MouseInput {
+    fn key_held(self, key: u8) -> bool {
+        let mask = match key {
+            1 => 1, 2 => 2, 4 => 4, 5 => 8, 6 => 16, _ => 0,
+        };
+        self.buttons & mask != 0
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Seat {
+    #[default]
+    Regular,
+    Driver,
+    Pilot,
+}
+
+struct KeyboardMouse {
+    keys: Vec<KeyState>,
+    mouse: MouseInput,
+    seat: Seat,
+    controls: Option<Arc<controls::Controls>>,
 }
 
 /// Default right-stick deflection per unit of mouse delta (`MACBOX_MOUSE_SENS`;
@@ -260,11 +318,11 @@ fn mouse_velocity_stick(vx: f64, vy: f64, sens_mul: f64, deadzone: f64) -> (f32,
 /// (down), inserting a released poll between repeated presses so each scroll
 /// notch registers cleanly.
 #[cfg(any(windows, test))]
-fn scroll_pulse(scroll_y: f64, pending: &mut u32, last: &mut u32) -> u32 {
+fn scroll_pulse(scroll_y: f64, pending: &mut u32, last: &mut u32, [up, down]: [u32; 2]) -> u32 {
     if scroll_y > 0.0 {
-        *pending |= LEFT_SHOULDER;
+        *pending |= up;
     } else if scroll_y < 0.0 {
-        *pending |= RIGHT_SHOULDER;
+        *pending |= down;
     }
     let out = *pending & !*last;
     *pending &= !out;
@@ -272,7 +330,7 @@ fn scroll_pulse(scroll_y: f64, pending: &mut u32, last: &mut u32) -> u32 {
     out
 }
 
-fn fallback_with(keys: &[KeyState], pc: bool) -> PadState {
+fn fallback_with(keys: &[KeyState], pc: bool, driving: bool) -> PadState {
     let on = |vk: u8| {
         if keys.iter().any(|k| k.virtual_key == vk) {
             1.0
@@ -282,15 +340,22 @@ fn fallback_with(keys: &[KeyState], pc: bool) -> PadState {
     };
     if pc {
         let walk_scale = if on(0xA4) != 0.0 { 0.42 } else { 1.0 }; // Left Alt -> walk
+        let forward = on(b'W');
+        let backward = on(b'S');
+        let (left_trigger, right_trigger, left_y) = if driving {
+            (backward, forward, 0.0)
+        } else {
+            (0.0, 0.0, (forward - backward) * walk_scale)
+        };
         PadState {
             buttons: PC_BUTTONS
                 .iter()
                 .filter(|(vk, _)| on(*vk) != 0.0)
                 .fold(0, |all, (_, bit)| all | bit),
-            left_trigger: 0.0,
-            right_trigger: 0.0,
+            left_trigger,
+            right_trigger,
             left_x: (on(b'D') - on(b'A')) * walk_scale,
-            left_y: (on(b'W') - on(b'S')) * walk_scale,
+            left_y,
             right_x: on(b'L') - on(b'J'),
             right_y: on(b'I') - on(b'K'),
         }
@@ -310,10 +375,6 @@ fn fallback_with(keys: &[KeyState], pc: bool) -> PadState {
     }
 }
 
-fn fallback(keys: &[KeyState]) -> PadState {
-    fallback_with(keys, pc_keymap_enabled())
-}
-
 /// Combines `extra` (from mouse look or `MACBOX_KEYS`) onto `base`.
 fn merge_pad(base: PadState, extra: PadState) -> PadState {
     PadState {
@@ -330,11 +391,11 @@ fn merge_pad(base: PadState, extra: PadState) -> PadState {
 /// Applies `scripted` keys to the first connected host pad, so `MACBOX_KEYS`
 /// works even when an XInput or virtual controller disables `FALLBACK`.
 #[cfg(any(test, feature = "diagnostics"))]
-fn merge_scripted(pads: &mut [Option<PadState>; PADS], scripted: &[KeyState]) {
+fn merge_scripted(pads: &mut [Option<PadState>; PADS], scripted: &[KeyState], pc_keymap: bool) {
     if scripted.is_empty() {
         return;
     }
-    let extra = fallback(scripted);
+    let extra = fallback_with(scripted, pc_keymap, false);
     if let Some(pad) = pads.iter_mut().flatten().next() {
         *pad = merge_pad(*pad, extra);
     }
@@ -537,6 +598,10 @@ struct State {
     running: Vec<(u64, ThreadId)>,
     /// macOS port: our input switches.
     mac: mac::Mac,
+    pc_keymap: bool,
+    last_mapping: (Seat, bool),
+    handoff: controls::Handoff,
+    drag: controls::Drag,
     /// Smoothed keyboard steering axis (`left_x`) and previous poll timestamp.
     steer_x: f32,
     last_steer_us: u64,
@@ -569,7 +634,7 @@ fn now() -> u64 {
 }
 
 impl Hub {
-    fn new(source: Box<dyn Source>, one_pad: bool) -> &'static Hub {
+    fn new(source: Box<dyn Source>, one_pad: bool, pc_keymap: bool) -> &'static Hub {
         let hub = Box::into_raw(Box::new(Hub {
             object: Object {
                 vtable: &INPUT,
@@ -585,6 +650,10 @@ impl Hub {
                 pending: Vec::new(),
                 running: Vec::new(),
                 mac: mac::Mac::default(),
+                pc_keymap,
+                last_mapping: (Seat::Regular, false),
+                handoff: controls::Handoff::default(),
+                drag: controls::Drag::default(),
                 steer_x: 0.0,
                 last_steer_us: 0,
             }),
@@ -602,8 +671,9 @@ impl Hub {
 
     /// A hub over the host's input, polled from now on.
     fn start(source: Box<dyn Source>) -> &'static Hub {
-        let hub = Hub::new(source, mac::one_pad_from_env());
-        hub.state().mac = mac::Mac::from_env();
+        let pc = pc_keymap_enabled();
+        let hub = Hub::new(source, mac::one_pad_from_env() || pc, pc);
+        hub.state().mac = mac::Mac::from_env(pc);
         hub.poll();
         std::thread::spawn(move || {
             loop {
@@ -620,20 +690,24 @@ impl Hub {
 
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
-        let (pads, keys, mouse, scripted) = {
+        let (pads, input, scripted) = {
             let mut source = lock(&self.source);
             let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
-            let keys = source.keys();
-            let mouse = source.mouse_pad();
+            let input = KeyboardMouse {
+                keys: source.keys(),
+                mouse: source.mouse_pad(),
+                seat: source.seat(),
+                controls: source.controls(),
+            };
             #[cfg(any(test, feature = "diagnostics"))]
             let scripted = source.scripted_keys();
             #[cfg(not(any(test, feature = "diagnostics")))]
             let scripted: [KeyState; 0] = [];
-            (pads, keys, mouse, scripted)
+            (pads, input, scripted)
         };
         let events = self
             .state()
-            .poll(&self.devices, self.one_pad, pads, keys, mouse, &scripted);
+            .poll(&self.devices, self.one_pad, pads, input, &scripted);
         self.deliver(events);
     }
 
@@ -678,8 +752,7 @@ impl State {
         devices: &[Device; DEVICES],
         one_pad: bool,
         pads: [Option<PadState>; PADS],
-        keys: Vec<KeyState>,
-        mouse: PadState,
+        input: KeyboardMouse,
         scripted: &[KeyState],
     ) -> Vec<Event> {
         let now = now();
@@ -698,10 +771,10 @@ impl State {
         });
         self.mac.dead_zones(&mut pads);
         if one_pad {
-            return self.poll_one_pad(devices, pads, keys, mouse, scripted, now, events);
+            return self.poll_one_pad(devices, pads, input, scripted, now, events);
         }
         #[cfg(any(test, feature = "diagnostics"))]
-        merge_scripted(&mut pads, scripted);
+        merge_scripted(&mut pads, scripted, self.pc_keymap);
         #[cfg(not(any(test, feature = "diagnostics")))]
         let _ = (&mut pads, scripted);
         let any_pad = pads.iter().any(Option::is_some);
@@ -709,28 +782,9 @@ impl State {
             let pad = self.mac.latch(slot, pad, now);
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
-        let fallback = (!any_pad).then(|| {
-            let mut kb = fallback(&keys);
-            if pc_keymap_enabled() && steer_ramp_enabled() {
-                let dt_s = if self.last_steer_us != 0 {
-                    (now.saturating_sub(self.last_steer_us) as f32 * 1e-6).clamp(0.001, 0.1)
-                } else {
-                    0.008
-                };
-                self.steer_x = ramp_steer(self.steer_x, kb.left_x, dt_s);
-                kb.left_x = self.steer_x;
-            } else {
-                self.steer_x = kb.left_x;
-            }
-            self.last_steer_us = now;
-            let base = merge_pad(kb, mouse);
-            #[cfg(any(test, feature = "diagnostics"))]
-            if !scripted.is_empty() {
-                return merge_pad(base, fallback(scripted));
-            }
-            base
-        });
-        let fallback = self.mac.latch(FALLBACK, fallback, now);
+        let fallback = (!any_pad).then(|| self.map_keyboard_mouse(&input, scripted, now));
+        let fallback = self.latch_stand_in(fallback, (input.seat, false), now);
+        let keys = input.keys;
         self.update(
             devices,
             FALLBACK,
@@ -742,6 +796,44 @@ impl State {
         events
     }
 
+    fn map_keyboard_mouse(&mut self, input: &KeyboardMouse, scripted: &[KeyState], now: u64) -> PadState {
+        let mut pad = if let Some(controls) = &input.controls {
+            if scripted.is_empty() {
+                controls.map(&input.keys, input.mouse, input.seat, &mut self.drag)
+            } else {
+                let keys: Vec<_> = input.keys.iter().chain(scripted).copied().collect();
+                controls.map(&keys, input.mouse, input.seat, &mut self.drag)
+            }
+        } else {
+            let keyboard = fallback_with(&input.keys, self.pc_keymap, input.seat == Seat::Driver);
+            let scripted = fallback_with(scripted, self.pc_keymap, input.seat == Seat::Driver);
+            merge_pad(merge_pad(keyboard, scripted), input.mouse.pad)
+        };
+        if input.seat == Seat::Driver && !self.drag.left_held && steer_ramp_enabled() {
+            let dt_s = if self.last_steer_us != 0 {
+                (now.saturating_sub(self.last_steer_us) as f32 * 1e-6).clamp(0.001, 0.1)
+            } else {
+                0.008
+            };
+            self.steer_x = ramp_steer(self.steer_x, pad.left_x, dt_s);
+            pad.left_x = self.steer_x;
+        } else {
+            self.steer_x = pad.left_x;
+        }
+        self.last_steer_us = now;
+        pad
+    }
+
+    fn latch_stand_in(&mut self, pad: Option<PadState>, mapping: (Seat, bool), now: u64) -> Option<PadState> {
+        if self.last_mapping != mapping {
+            self.last_mapping = mapping;
+            if let Some(pad) = pad {
+                self.mac.reset_stand_in_triggers(pad);
+            }
+        }
+        self.mac.latch(FALLBACK, pad, now)
+    }
+
     /// macOS port: [`State::poll`] with `MACBOX_ONE_PAD` (gameinput_mac.rs):
     /// the host slots stay empty and the keyboard's stand-in, always there,
     /// takes the keys, scripted keys and every host pad.
@@ -749,8 +841,7 @@ impl State {
         &mut self,
         devices: &[Device; DEVICES],
         pads: [Option<PadState>; PADS],
-        keys: Vec<KeyState>,
-        mouse: PadState,
+        input: KeyboardMouse,
         scripted: &[KeyState],
         now: u64,
         mut events: Vec<Event>,
@@ -759,18 +850,26 @@ impl State {
             let _ = self.mac.latch(slot, None, now);
             self.update(devices, slot, None, now, &mut events);
         }
-        let base = merge_pad(fallback(&keys), mouse);
-        #[cfg(any(test, feature = "diagnostics"))]
-        let base = if scripted.is_empty() {
+        let pad_only = match input.controls.as_ref().map(|settings| settings.mode) {
+            Some(controls::Mode::Pad) => true,
+            Some(controls::Mode::Auto) => self.handoff.pad_active(&pads, now),
+            _ => false,
+        };
+        #[cfg(windows)]
+        controls::PAD_ACTIVE.store(pad_only, Ordering::Relaxed);
+        let base = if pad_only {
+            self.drag = controls::Drag::default();
+            PadState::default()
+        } else {
+            self.map_keyboard_mouse(&input, scripted, now)
+        };
+        let merged = if !pad_only && input.controls.as_ref().is_some_and(|s| s.mode == controls::Mode::Auto) {
             base
         } else {
-            merge_pad(base, fallback(scripted))
+            mac::one_pad(base, &pads)
         };
-        #[cfg(not(any(test, feature = "diagnostics")))]
-        let _ = scripted;
-        let pad = self
-            .mac
-            .latch(FALLBACK, Some(mac::one_pad(base, &pads)), now);
+        let pad = self.latch_stand_in(Some(merged), (input.seat, pad_only), now);
+        let keys = if pad_only { Vec::new() } else { input.keys };
         self.update(devices, FALLBACK, pad.map(Value::Pad), now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
@@ -1543,7 +1642,7 @@ mod host {
             })
         }
 
-        fn step_velocity(&mut self, dx: f64, dy: f64) -> (f32, f32) {
+        fn step_velocity(&mut self, dx: f64, dy: f64, settings: Option<&controls::Controls>) -> (f32, f32) {
             let now = Instant::now();
             let dt = self
                 .last_poll
@@ -1560,7 +1659,10 @@ mod host {
                 self.vx = 0.0;
                 self.vy = 0.0;
             }
-            mouse_velocity_stick(self.vx, self.vy, Self::sensitivity(), Self::deadzone())
+            let sensitivity = settings.and_then(|s| s.sensitivity).filter(|_| std::env::var_os("MACBOX_MOUSE_SENS").is_none()).unwrap_or_else(Self::sensitivity);
+            let deadzone = settings.and_then(|s| s.deadzone).filter(|_| std::env::var_os("MACBOX_MOUSE_DEADZONE").is_none()).unwrap_or_else(Self::deadzone);
+            let vy = if settings.is_some_and(|s| s.invert_y) { -self.vy } else { self.vy };
+            mouse_velocity_stick(self.vx, vy, sensitivity, deadzone)
         }
 
         fn reset_velocity(&mut self) {
@@ -1569,39 +1671,53 @@ mod host {
             self.last_poll = None;
         }
 
-        fn poll(&mut self) -> PadState {
+        fn sample(&mut self, dx: f64, dy: f64, scroll: f64, buttons: u32, settings: Option<&controls::Controls>) -> MouseInput {
+            let (right_x, right_y) = self.step_velocity(dx, dy, settings);
+            let scroll = if settings.is_some_and(|s| s.invert_wheel) { -scroll } else { scroll };
+            let wheel_buttons = settings.map_or([LEFT_SHOULDER, RIGHT_SHOULDER], controls::Controls::wheel_buttons);
+            let mut pad = PadState {
+                buttons: scroll_pulse(scroll, &mut self.wheel, &mut self.last_wheel, wheel_buttons),
+                right_x, right_y, ..Default::default()
+            };
+            if settings.is_none() {
+                pad.right_trigger = f32::from(buttons & 1 != 0);
+                pad.left_trigger = f32::from(buttons & 2 != 0);
+                if buttons & 4 != 0 { pad.buttons |= RIGHT_STICK; }
+            }
+            MouseInput { pad, buttons, dx, dy, captured: true }
+        }
+
+        fn poll(&mut self) -> MouseInput {
+            let settings = pc_keymap_enabled().then(controls::current);
+            let settings = settings.as_deref();
+            let blocked = controls_ui::is_open() || (settings.is_some()
+                && (controls::pad_active() || settings.is_some_and(|s| s.mode == controls::Mode::Pad)));
             if !Self::enabled() {
-                return PadState::default();
+                return MouseInput::default();
             }
             // Prefer native macOS AppKit relative mouse deltas + click-to-capture
             // + scroll wheel via the Metal bridge when active.
-            if let Some((dx, dy, scroll_y, buttons, captured)) = gdk_gpu::metal_poll_mouse() {
-                if !captured {
+            if let Some((dx, dy, scroll_y, buttons, captured)) = gdk_gpu::metal_poll_mouse(blocked) {
+                if !captured || blocked {
                     self.wheel = 0;
                     self.last_wheel = 0;
                     self.reset_velocity();
-                    return PadState::default();
+                    return MouseInput::default();
                 }
-                let (right_x, right_y) = self.step_velocity(dx, dy);
-                let mut btns = scroll_pulse(scroll_y, &mut self.wheel, &mut self.last_wheel);
-                if buttons & 4 != 0 {
-                    btns |= RIGHT_STICK; // MMB -> R3 (look behind / zoom)
-                }
-                return PadState {
-                    buttons: btns,
-                    right_trigger: f32::from(u8::from(buttons & 1 != 0)), // LMB -> RT
-                    left_trigger: f32::from(u8::from(buttons & 2 != 0)),  // RMB -> LT
-                    right_x,
-                    right_y,
-                    ..Default::default()
-                };
+                return self.sample(dx, dy, scroll_y, buttons, settings);
+            }
+            if blocked {
+                self.locked = false;
+                self.last_pos = None;
+                self.reset_velocity();
+                return MouseInput::default();
             }
             let Some(hwnd) = focused_window() else {
                 self.locked = false;
                 self.toggle_held = false;
                 self.last_pos = None;
                 self.reset_velocity();
-                return PadState::default();
+                return MouseInput::default();
             };
             let mut rect = RECT::default();
             let mut tl = POINT { x: 0, y: 0 };
@@ -1621,7 +1737,7 @@ mod host {
             };
             if !ok || br.x <= tl.x || br.y <= tl.y {
                 self.last_pos = None;
-                return PadState::default();
+                return MouseInput::default();
             }
             let in_client = pt.x >= tl.x && pt.x < br.x && pt.y >= tl.y && pt.y < br.y;
             let cx = tl.x + (br.x - tl.x) / 2;
@@ -1630,13 +1746,17 @@ mod host {
             // SAFETY: plain key-state queries.
             let key_down = |vk: i32| unsafe { GetAsyncKeyState(vk) } < 0;
             let f8 = key_down(0x77); // VK_F8
-            let mbtn = in_client && key_down(0x04); // VK_MBUTTON
-            let esc = key_down(0x1B); // VK_ESCAPE
-
-            let toggle_now = f8 || mbtn;
+            let click = in_client && key_down(0x01);
+            let release = key_down(0x79) || (key_down(0x12) && key_down(0x1B));
+            let raw = raw_mouse::take(hwnd);
+            let toggle_now = f8 || click;
+            let mut captured_now = false;
             if toggle_now && !self.toggle_held {
-                self.locked = !self.locked;
-                if self.locked {
+                if f8 || !self.locked {
+                    self.locked = !self.locked;
+                    captured_now = self.locked;
+                }
+                if captured_now && raw.is_none() {
                     // SAFETY: centers cursor inside our focused client area.
                     unsafe { SetCursorPos(cx, cy) };
                     self.last_pos = Some((cx, cy));
@@ -1645,9 +1765,18 @@ mod host {
                 }
             }
             self.toggle_held = toggle_now;
-            if esc && self.locked {
+            if release && self.locked {
                 self.locked = false;
                 self.last_pos = None;
+            }
+            if !self.locked || captured_now {
+                self.reset_velocity();
+                return MouseInput::default();
+            }
+            let buttons = [0x01, 0x02, 0x04, 0x05, 0x06].into_iter().enumerate()
+                .fold(0, |all, (index, vk)| all | (u32::from(key_down(vk)) << index));
+            if let Some(raw) = raw {
+                return self.sample(raw.dx, raw.dy, raw.scroll, buttons | raw.pressed, settings);
             }
 
             let (dx, dy) = if self.locked {
@@ -1667,19 +1796,10 @@ mod host {
             } else {
                 self.last_pos = None;
                 self.reset_velocity();
-                return PadState::default();
+                return MouseInput::default();
             };
 
-            let (right_x, right_y) = self.step_velocity(f64::from(dx), f64::from(dy));
-            let right_trigger = if key_down(0x01) { 1.0 } else { 0.0 }; // VK_LBUTTON -> RT
-            let left_trigger = if key_down(0x02) { 1.0 } else { 0.0 }; // VK_RBUTTON -> LT
-            PadState {
-                left_trigger,
-                right_trigger,
-                right_x,
-                right_y,
-                ..Default::default()
-            }
+            self.sample(f64::from(dx), f64::from(dy), 0.0, buttons, settings)
         }
     }
 
@@ -1698,6 +1818,7 @@ mod host {
         /// `GameController.framework` controllers.
         native_packet: [u32; PADS],
         native_last: [Option<PadState>; PADS],
+        settings_held: bool,
     }
 
     fn key_state(vk: u8) -> KeyState {
@@ -1771,13 +1892,25 @@ mod host {
             // macOS port: scripted keys also in the normal build, so a test
             // run needs nobody at the keyboard (empty unless MACBOX_KEYS is set).
             let mut down = scripted();
-            let focused = focused();
+            let window = focused_window();
+            // SAFETY: this just queries the state of F10.
+            let settings_held = window.is_some() && unsafe { GetAsyncKeyState(0x79) } < 0;
+            if let Some(window) = window
+                && settings_held && !self.settings_held && !controls_ui::is_open() && pc_keymap_enabled()
+            {
+                controls_ui::toggle(window);
+            }
+            self.settings_held = settings_held;
+            let focused = window.is_some() && !controls_ui::is_open();
             let mut held = Vec::new();
             if focused {
+                // SAFETY: this just queries the current state of Alt.
+                let alt = unsafe { GetAsyncKeyState(0x12) } < 0;
                 // Left/right modifier keys only, as devices report them; no
                 // mouse buttons (below 0x08).
                 held = (0x08..=0xFE_u8)
-                    .filter(|vk| !(0x10..=0x12).contains(vk) && !down.contains(vk))
+                    .filter(|vk| !(0x10..=0x12).contains(vk) && !down.contains(vk)
+                        && !(pc_keymap_enabled() && *vk == 0x79) && !(alt && *vk == 0x0d))
                     // SAFETY: plain queries.
                     .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
                     .collect();
@@ -1800,8 +1933,16 @@ mod host {
             }
         }
 
-        fn mouse_pad(&mut self) -> PadState {
+        fn mouse_pad(&mut self) -> MouseInput {
             self.mouse.poll()
+        }
+
+        fn seat(&mut self) -> Seat {
+            if pc_keymap_enabled() { vehicle::seat() } else { Seat::Regular }
+        }
+
+        fn controls(&mut self) -> Option<Arc<controls::Controls>> {
+            pc_keymap_enabled().then(controls::current)
         }
 
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
@@ -1870,11 +2011,6 @@ mod host {
         }
     }
 
-    /// The foreground window is one of ours (the title's or our fallback).
-    fn focused() -> bool {
-        focused_window().is_some()
-    }
-
     #[test]
     fn host_pads_convert_to_console_pads() {
         let pad = XINPUT_GAMEPAD {
@@ -1913,6 +2049,9 @@ mod tests {
         pads: [Option<PadState>; PADS],
         keys: Vec<KeyState>,
         scripted: Vec<KeyState>,
+        mouse: MouseInput,
+        seat: Seat,
+        controls: Option<Arc<controls::Controls>>,
         rumble: Vec<(usize, u16, u16)>,
     }
 
@@ -1928,6 +2067,15 @@ mod tests {
         fn scripted_keys(&mut self) -> Vec<KeyState> {
             self.0.lock().unwrap().scripted.clone()
         }
+        fn mouse_pad(&mut self) -> MouseInput {
+            self.0.lock().unwrap().mouse
+        }
+        fn seat(&mut self) -> Seat {
+            self.0.lock().unwrap().seat
+        }
+        fn controls(&mut self) -> Option<Arc<controls::Controls>> {
+            self.0.lock().unwrap().controls.clone()
+        }
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
             self.0.lock().unwrap().rumble.push((slot, low, high));
         }
@@ -1938,8 +2086,12 @@ mod tests {
     }
 
     fn fake_with(one_pad: bool) -> (&'static Hub, Arc<Mutex<FakeHost>>) {
+        fake_with_keymap(one_pad, false)
+    }
+
+    fn fake_with_keymap(one_pad: bool, pc_keymap: bool) -> (&'static Hub, Arc<Mutex<FakeHost>>) {
         let host = Arc::new(Mutex::new(FakeHost::default()));
-        let hub = Hub::new(Box::new(Fake(Arc::clone(&host))), one_pad);
+        let hub = Hub::new(Box::new(Fake(Arc::clone(&host))), one_pad, pc_keymap);
         hub.poll();
         (hub, host)
     }
@@ -2582,13 +2734,13 @@ mod tests {
 
         // Scroll wheel pulses LB/RB with a release poll between repeats.
         let (mut pending, mut last) = (0, 0);
-        assert_eq!(scroll_pulse(1.0, &mut pending, &mut last), LEFT_SHOULDER);
-        assert_eq!(scroll_pulse(1.0, &mut pending, &mut last), 0);
-        assert_eq!(scroll_pulse(0.0, &mut pending, &mut last), LEFT_SHOULDER);
-        assert_eq!(scroll_pulse(-1.0, &mut pending, &mut last), RIGHT_SHOULDER);
+        assert_eq!(scroll_pulse(1.0, &mut pending, &mut last, [LEFT_SHOULDER, RIGHT_SHOULDER]), LEFT_SHOULDER);
+        assert_eq!(scroll_pulse(1.0, &mut pending, &mut last, [LEFT_SHOULDER, RIGHT_SHOULDER]), 0);
+        assert_eq!(scroll_pulse(0.0, &mut pending, &mut last, [LEFT_SHOULDER, RIGHT_SHOULDER]), LEFT_SHOULDER);
+        assert_eq!(scroll_pulse(-1.0, &mut pending, &mut last, [LEFT_SHOULDER, RIGHT_SHOULDER]), RIGHT_SHOULDER);
 
         // Merging mouse look + triggers onto keyboard fallback preserves WASD + Space=A and combines triggers.
-        let kb = fallback(&[key(b'W'), key(0x20), key(b'Z')]);
+        let kb = fallback_with(&[key(b'W'), key(0x20), key(b'Z')], false, false);
         assert_eq!(kb.buttons, A);
         let mouse = PadState {
             buttons: LEFT_SHOULDER,
@@ -2607,12 +2759,61 @@ mod tests {
     }
 
     #[test]
+    fn pc_keyboard_driving_follows_the_driver_seat() {
+        for one_pad in [false, true] {
+            let (hub, host) = fake_with_keymap(one_pad, true);
+            hub.state().mac = mac::latch_for_tests(1_000_000);
+            host.lock().unwrap().controls = Some(Arc::new(controls::Controls::parse("")));
+            let poll = |driving, keys: &[u8], mouse| {
+                let mut host = host.lock().unwrap();
+                host.seat = if driving { Seat::Driver } else { Seat::Regular };
+                host.keys = keys.iter().copied().map(key).collect();
+                host.mouse = mouse;
+                drop(host);
+                hub.poll();
+                let reading = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+                let state = pad(reading);
+                release(reading);
+                state
+            };
+            let mouse = MouseInput {
+                buttons: 3,
+                pad: PadState { right_x: 0.5, ..Default::default() },
+                captured: true,
+                ..Default::default()
+            };
+
+            let walking = poll(false, b"W", MouseInput::default());
+            assert_eq!(walking.left_y, 1.0);
+            assert_eq!((walking.left_trigger, walking.right_trigger), (0.0, 0.0));
+
+            let accelerating = poll(true, b"WD", mouse);
+            assert_eq!((accelerating.left_trigger, accelerating.right_trigger), (0.0, 1.0));
+            assert!(accelerating.left_x > 0.0);
+            assert_eq!(accelerating.left_y, 0.0);
+            assert_eq!(accelerating.right_x, mouse.pad.right_x);
+
+            let exited = poll(false, b"S", MouseInput::default());
+            assert_eq!(exited.left_y, -1.0);
+            assert_eq!((exited.left_trigger, exited.right_trigger), (0.0, 0.0));
+
+            let braking = poll(true, b"S", mouse);
+            assert_eq!((braking.left_trigger, braking.right_trigger), (1.0, 0.0));
+            assert_eq!(braking.left_y, 0.0);
+
+            let shooting = poll(false, b"", mouse);
+            assert_eq!((shooting.left_trigger, shooting.right_trigger), (1.0, 1.0));
+        }
+    }
+
+    #[test]
     fn pc_keymap_mouse_deadzone_and_steer_ramp() {
         // PC keymap: LShift=A (sprint), Space=X (jump/handbrake), F=Y (vehicle),
         // R=B (reload), Tab=LB (wheel), Q=RB (cover), LCtrl=L3 (crouch), Esc=Menu, LAlt=walk.
         let pc = fallback_with(
             &[key(b'W'), key(0xA4), key(0xA0), key(0x20), key(b'F'), key(b'R'), key(0x09), key(b'Q'), key(0xA2), key(0x1B)],
             true,
+            false,
         );
         assert_eq!(pc.buttons, A | X | Y | B | LEFT_SHOULDER | RIGHT_SHOULDER | LEFT_STICK | MENU);
         assert!((pc.left_y - 0.42).abs() < 1e-5, "LAlt scales movement to walk speed");

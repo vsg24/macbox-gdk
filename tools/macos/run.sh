@@ -150,6 +150,12 @@ d MACBOX_VIEW_INLINE all
 d MACBOX_INPUT_LATCH 1
 d MACBOX_INPUT_REFOCUS 1
 d MACBOX_KEYMAP pc
+d MACBOX_CONTROLS_FILE "${XDG_CONFIG_HOME:-$HOME/.config}/macbox-gdk/controls.ini"
+driving_profile="${XDG_CONFIG_HOME:-$HOME/.config}/macbox-gdk/driving-build.txt"
+if [ -z "${MACBOX_DRIVING_BUILD+x}" ] && [ -f "$driving_profile" ]; then
+    MACBOX_DRIVING_BUILD="$(cat "$driving_profile")"
+    export MACBOX_DRIVING_BUILD
+fi
 d MACBOX_TEXTURE_BACK 1
 # Decommit freed mimalloc arenas promptly under Wine so multi-thread bursts
 # (shader translation, descriptor sync, streaming) do not retain gigabytes of
@@ -162,7 +168,7 @@ d MIMALLOC_ARENA_EAGER_COMMIT 0
 d MACBOX_MLOCK_XMEM 1
 
 # Convert POSIX /... path env vars to Wine Z:\... paths for gdk-run.exe.
-for var in MACBOX_GAME_DIR MACBOX_CACHE_DIR MACBOX_DATA_DIR MACBOX_FIDELITYFX_DIR MACBOX_BCPACK_TABLES MACBOX_CONFIG; do
+for var in MACBOX_GAME_DIR MACBOX_CACHE_DIR MACBOX_DATA_DIR MACBOX_FIDELITYFX_DIR MACBOX_BCPACK_TABLES MACBOX_CONFIG MACBOX_CONTROLS_FILE; do
     eval "val=\${$var:-}"
     if [ -n "$val" ]; then
         export "$var=$(winpath "$val")"

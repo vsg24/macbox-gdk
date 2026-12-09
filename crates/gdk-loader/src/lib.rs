@@ -58,7 +58,7 @@ pub use crash::{
     report_unhandled,
 };
 #[cfg(windows)]
-pub use patch::patch_code;
+pub use patch::{patch_code, redirect_direct_call};
 pub use prepare::{PrepareError, PreparedImage, prepare};
 pub use resolve::{ImportResolver, Provenance, Resolution};
 #[cfg(all(windows, feature = "diagnostics"))]

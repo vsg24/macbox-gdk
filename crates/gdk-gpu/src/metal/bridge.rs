@@ -167,6 +167,7 @@ pub(crate) struct PollMouseArgs {
     pub(crate) buttons: u64,
     pub(crate) captured: u64,
     pub(crate) ok: u64,
+    pub(crate) blocked: u64,
 }
 
 /// A shared, untracked Metal buffer (`make_buffer`).

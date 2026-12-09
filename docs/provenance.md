@@ -10,6 +10,8 @@
 | Wave synchronization and shader regressions | Inherited implementation notes attribute some workloads to observations of title shaders. The tests construct instructions and use a CPU model. Independent source authorization remains undocumented for these observations. |
 | Console shader-container layouts | `crates/gdk-shader/src/native.rs` records layouts observed in shipped titles. The repository does not document authorization for the original samples or an independent derivation. |
 | BCPack constant tables | `crates/gdk-formats/src/bcpack-tables.bin` (77,982 bytes) holds the static rANS probability models, rank tables, BC7 control codes, and dictionaries required to decode console BCPack DirectStorage streams (explicitly exempted in `xtask/src/policy.rs`). |
+| Local vehicle controls | Seat detection and camera hold adapted from [LarpCity's GPL-3.0 vehicle reader](https://github.com/larpcity/larp/blob/1243a7b09f00129114726d15fea8db49b944b666/crates/larp-hle/src/vehicle.rs), which credits TrustNo1's Darner. |
+| Keyboard keycap prompts | The movie parser, keycap renderer, font outlines and runtime integration were adapted from the [LarpCity source](https://github.com/larpcity/larp/tree/1243a7b09f00129114726d15fea8db49b944b666) under GPL-3.0. The source files preserve the original notices. |
 
 Changes to the imported source on December 1, 2026 include store entitlement handling, diagnostic output checks, replacement loader test inputs and removal of a benchmark attributed to title shader disassembly. Keep upstream notices with redistributed files. Resolve the outstanding source and license questions before publishing the full workspace.
 

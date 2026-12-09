@@ -95,6 +95,7 @@ const LATCH_HOLD: u64 = 15_000;
 /// With no reading handed out for this long (µs) the latch lets go, so that a
 /// title that stops asking for a pad never finds a button stuck down.
 const LATCH_MAX: u64 = 2_000_000;
+const PC_LATCH_MAX: u64 = 100_000;
 
 #[derive(Clone, Copy, Debug, Default)]
 struct Latch {
@@ -132,9 +133,12 @@ impl Latch {
         self.handed = now;
     }
 
-    fn apply(&mut self, pad: PadState, now: u64, hold: u64) -> PadState {
-        if self.holding.is_none() && now.saturating_sub(self.handed) >= LATCH_MAX {
+    fn apply(&mut self, pad: PadState, now: u64, hold: u64, limit: u64) -> PadState {
+        if self.holding.is_none() && now.saturating_sub(self.handed) >= limit {
             self.hand_out(now);
+            if limit == PC_LATCH_MAX {
+                self.holding = None;
+            }
         }
         let host = pad.buttons;
         self.again |= self.up & host;
@@ -928,6 +932,7 @@ pub(super) struct Mac {
     /// `Some(hold)` with the latch on.
     latch: Option<u64>,
     latches: [Latch; LATCHED],
+    pc: bool,
     /// Share of stick travel read as centred; 0 is off.
     dead_zone: f32,
 }
@@ -944,11 +949,11 @@ fn dead_zone(x: f32, y: f32, zone: f32) -> (f32, f32) {
 
 impl Mac {
     /// The switches from the environment, one log line for each one on.
-    pub(super) fn from_env() -> Mac {
+    pub(super) fn from_env(pc: bool) -> Mac {
         let on =
             |name: &str| std::env::var(name).is_ok_and(|v| !matches!(v.trim(), "" | "0" | "off"));
-        let mut mac = Mac::default();
-        if on("MACBOX_INPUT_LATCH") {
+        let mut mac = Mac { pc, ..Mac::default() };
+        if on("MACBOX_INPUT_LATCH") || (pc && std::env::var_os("MACBOX_INPUT_LATCH").is_none()) {
             tracing::info!(
                 hold_ms = LATCH_HOLD / 1000,
                 "input latch: presses and releases between two readings show in the next (MACBOX_INPUT_LATCH)"
@@ -1000,7 +1005,16 @@ impl Mac {
             };
             return None;
         };
-        Some(latch.apply(pad, now, hold))
+        let limit = if self.pc && index == FALLBACK { PC_LATCH_MAX } else { LATCH_MAX };
+        Some(latch.apply(pad, now, hold, limit))
+    }
+
+    /// Drop trigger samples from the previous keyboard and mouse mapping.
+    pub(super) fn reset_stand_in_triggers(&mut self, pad: PadState) {
+        let latch = &mut self.latches[FALLBACK];
+        let triggers = [pad.left_trigger, pad.right_trigger];
+        latch.peak = triggers;
+        latch.triggers = triggers;
     }
 
     /// A reading of device `index` went to the title at `now`.
@@ -1057,6 +1071,16 @@ mod tests {
     use super::*;
 
     const A: u32 = 4;
+
+    #[test]
+    fn pc_mouse_taps_expire_after_one_tenth_of_a_second() {
+        let mut mac = Mac { pc: true, latch: Some(LATCH_HOLD), ..Mac::default() };
+        let click = PadState { buttons: A, right_trigger: 1.0, ..PadState::default() };
+        let neutral = PadState::default();
+        assert_eq!(mac.latch(FALLBACK, Some(click), 1), Some(click));
+        assert_eq!(mac.latch(FALLBACK, Some(neutral), 99_999), Some(click));
+        assert_eq!(mac.latch(FALLBACK, Some(neutral), 100_000), Some(neutral));
+    }
 
     #[test]
     fn one_pad_takes_every_button_and_the_furthest_axis() {

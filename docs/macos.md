@@ -89,7 +89,34 @@ This builds `target/metal/x86_64-unix/macbox_metal.so` and `target/metal/x86_64-
 
 Wine is built with SDL2 (`tools/macos/build-deps.sh`). Wireless Xbox controllers work out of the box. For DualShock 4 / DualSense controllers, if HID input conflicts with SDL2, disable hidraw in the Wine prefix registry (`HKLM\System\CurrentControlSet\Services\WineBus` → `DisableHidraw = 1`).
 
-When no physical controller is connected, keyboard + mouse drive a virtual Xbox gamepad:
+The default `pc` keymap uses **Classic PC**. Choose **Modern PC** in **F10 → Controls** for the prior MacBox layout. Click inside the game window to capture the mouse. **F10**, **F8**, **Option+Esc**, or switching away releases it. **F9** toggles the Metal performance HUD and **Option+Enter** toggles borderless mode.
+
+| Classic PC | Keys |
+| --- | --- |
+| Move or steer | W, A, S, D |
+| Camera and aim | Mouse movement |
+| Shoot and aim | Left and right mouse buttons, or X and Z |
+| Sprint, jump and crouch | Shift, Space and Ctrl |
+| Confirm, cancel and melee | Enter, Backspace and B |
+| Interact or enter and exit a vehicle | F or E |
+| Item wheel and next panel | Tab and Tab + middle click |
+| Cover and look behind | Q or middle click, and C |
+| Focus and phone | Caps Lock and T |
+| D-pad and weapon cycling | Arrows and scroll wheel |
+| Map and pause | M or V, and Esc or P |
+
+**F10** opens the controls editor. Pick a preset or edit the bindings and mouse options, then choose **Save**. You can enter several keys separated by commas or use `none` to unbind an action. Binding changes create a Custom profile and take effect when saved. Import and export share the controls only. The launcher stores them in `~/.config/macbox-gdk/controls.ini` (or `$XDG_CONFIG_HOME/macbox-gdk/controls.ini`). Set `MACBOX_CONTROLS_FILE` to use a different file.
+
+- **Input modes.** `mode = auto` gives an active physical controller priority until it has been idle for 300 ms or disconnects. `mnk` keeps keyboard and mouse controls available with a controller attached. `pad` disables their gamepad mapping. `MACBOX_CONTROLS` overrides this setting.
+- **Mouse options.** Set `mouse_sensitivity`, `mouse_deadzone`, `invert_y`, and `invert_wheel`. The native Metal path uses AppKit relative motion and the Win32 path uses Raw Input. Short PC inputs are retained for the next gamepad poll for up to 100 ms.
+- **Puzzle sticks.** Hold Mouse4 for left-stick drag or R/Mouse5 for right-stick drag. Move the mouse to position the stick, then release to center it. Rebind `left_stick_drag` and `right_stick_drag` or adjust `stick_drag_range`.
+- **Ground vehicles.** With the local build profile, W accelerates, S brakes or reverses, A/D steer, Space applies the handbrake, and Shift/Ctrl lean. G sounds the horn, Q opens the radio/vehicle menu, and H toggles headlights. Walking controls return automatically after leaving the seat. Set `keyboard_driving = 0` to use the usual PC mapping or `vehicle_auto_center = 0` to hold the vehicle camera where you move it.
+- **Aircraft.** In the pilot's seat, W/S control throttle, A/D control the rudder, I/K and Num8/Num5 change pitch, and J/L and Num4/Num6 roll. Num+/Num− are alternate throttle keys and Num7/Num9 are alternate rudder keys. Space/Num0 fire and G toggles landing gear. Set `flight_mouse = 1` for mouse pitch and roll.
+- **Keycap prompts.** On the supported build, `prompts = auto` uses keyboard labels when no controller is detected at startup or the input mode is `mnk`. Set `prompts = keys` to force keycaps or `prompts = pad` for gamepad icons. Relaunch after changing the bindings or prompt mode to refresh in-game labels.
+
+Vehicle controls and keycap prompts use the local executable profile. The macOS launcher reads the full BLAKE3 fingerprint from `~/.config/macbox-gdk/driving-build.txt` (or `$XDG_CONFIG_HOME/macbox-gdk/driving-build.txt`). Set `MACBOX_DRIVING_BUILD=0` to disable the local profile for a launch.
+
+The `legacy` layout uses these bindings:
 - **Left stick:** `W` / `A` / `S` / `D`
 - **Right stick (camera/aim):** Click inside the game window to capture & hide the cursor for native relative mouse-look (`Esc`, `F8`, or losing focus releases), or `I` / `J` / `K` / `L`
 - **Triggers:** `Right Click` / `Z` (LT), `Left Click` / `C` (RT)

@@ -249,8 +249,8 @@ pub fn metal_physical_reserved(base: usize, len: usize) {
 /// Polls accumulated native AppKit relative mouse motion, scroll wheel, and
 /// latched button state (`LMB=bit0, RMB=bit1`) when running on the Metal backend.
 #[cfg(windows)]
-pub fn metal_poll_mouse() -> Option<(f64, f64, f64, u32, bool)> {
-    metal::metal()?.poll_mouse()
+pub fn metal_poll_mouse(blocked: bool) -> Option<(f64, f64, f64, u32, bool)> {
+    metal::metal()?.poll_mouse(blocked)
 }
 
 /// Polls a native macOS GameController.framework gamepad (DualShock 4,

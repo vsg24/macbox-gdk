@@ -106,6 +106,9 @@ pub fn run(
     drop(prepared);
     gdk_hle::runtime::set_main_image(image.base());
     gdk_hle::runtime::set_image_path(image.base(), exe);
+    if execute {
+        gdk_hle::modules::gameinput::configure_vehicle_controls(hash.as_str(), &image);
+    }
     println!(
         "mapped at      {:#x} (preferred {:#x})",
         image.base(),

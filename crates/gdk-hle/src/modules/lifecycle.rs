@@ -506,12 +506,54 @@ fn make_stand_in(
                 wm::SendMessageW(window, wm::WM_SETICON, kind as usize, icon as isize);
             }
         }
+        super::gameinput::register_raw_mouse(window);
         window
     }
 }
 
 /// Destroys a stand-in (posted when the title's window goes).
 const DESTROY_STAND_IN: u32 = wm::WM_APP + 0x7649;
+
+thread_local! {
+    static WINDOWED_PLACEMENT: std::cell::Cell<Option<(isize, wm::WINDOWPLACEMENT)>> = const { std::cell::Cell::new(None) };
+}
+
+fn toggle_borderless(hwnd: HWND) {
+    use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+
+    WINDOWED_PLACEMENT.with(|saved| {
+        // SAFETY: this runs on the stand-in's thread, and the window and buffers are live.
+        unsafe {
+            let flags = wm::SWP_FRAMECHANGED | wm::SWP_NOZORDER | wm::SWP_NOACTIVATE;
+            if let Some((style, placement)) = saved.take() {
+                wm::SetWindowLongPtrW(hwnd, wm::GWL_STYLE, style);
+                wm::SetWindowPlacement(hwnd, &placement);
+                wm::SetWindowPos(hwnd, std::ptr::null_mut(), 0, 0, 0, 0,
+                    flags | wm::SWP_NOMOVE | wm::SWP_NOSIZE);
+                return;
+            }
+            let mut monitor = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+            let mut placement = wm::WINDOWPLACEMENT {
+                length: size_of::<wm::WINDOWPLACEMENT>() as u32, ..Default::default()
+            };
+            if GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut monitor) == 0
+                || wm::GetWindowPlacement(hwnd, &mut placement) == 0
+            {
+                return;
+            }
+            let style = wm::GetWindowLongPtrW(hwnd, wm::GWL_STYLE);
+            let rect = monitor.rcMonitor;
+            wm::SetWindowLongPtrW(hwnd, wm::GWL_STYLE, style & !(wm::WS_OVERLAPPEDWINDOW as isize));
+            if wm::SetWindowPos(hwnd, std::ptr::null_mut(), rect.left, rect.top,
+                rect.right - rect.left, rect.bottom - rect.top, flags) != 0
+            {
+                saved.set(Some((style, placement)));
+            } else {
+                wm::SetWindowLongPtrW(hwnd, wm::GWL_STYLE, style);
+            }
+        }
+    });
+}
 
 extern "system" fn stand_in_proc(
     hwnd: HWND,
@@ -520,6 +562,13 @@ extern "system" fn stand_in_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match message {
+        wm::WM_INPUT => super::gameinput::raw_mouse_message(hwnd, lparam),
+        wm::WM_SYSKEYDOWN if wparam == 0x0d && lparam & (1 << 29) != 0 => {
+            if lparam & (1 << 30) == 0 {
+                toggle_borderless(hwnd);
+            }
+            return 0;
+        }
         // A user close (close button, Alt+F4, window or taskbar menu).
         wm::WM_CLOSE => {
             end_title("window closed", Box::new(|| {}));
