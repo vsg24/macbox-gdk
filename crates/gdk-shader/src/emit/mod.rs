@@ -320,6 +320,10 @@ mod mark_tests;
 mod mask_flag_tests;
 #[cfg(test)]
 mod mask_join_tests;
+#[cfg(test)]
+mod mask_skip_tests;
+#[cfg(test)]
+mod scalar_pack_tests;
 mod deltas;
 mod rect;
 pub use container::sign as sign_container;
@@ -1436,6 +1440,20 @@ pub fn code_table_loads() -> u32 {
     lower::take_code_table_loads()
 }
 
+/// Local fix: whether the program this thread translates next may keep a
+/// form opened in part where no opened form is exact everywhere
+/// (`walk::partial`; `Options::halves_walk` with half-local reads): 0 no,
+/// 1 yes, 2 yes if it has no atomics and no LDS.
+pub fn set_walk_partial(mode: u8) {
+    walk::set_walk_partial(mode);
+}
+
+/// Local fix: whether the translation this thread made last kept a form
+/// opened in part; clears it.
+pub fn walk_partial_kept() -> bool {
+    walk::take_kept_partial()
+}
+
 /// Wave64 compute programs of more than 32 threads that load a UAV (or run
 /// an atomic on one) after a UAV store with no group barrier between, which
 /// the console's lockstep orders and 32-lane host waves do not
@@ -2338,6 +2356,7 @@ mod tests {
                 view_addresses: false,
                 heap: false,
                 heap_writes: false,
+                heap_domains: 0,
                 view_marks: false,
                 host_reads: Default::default(),
             })

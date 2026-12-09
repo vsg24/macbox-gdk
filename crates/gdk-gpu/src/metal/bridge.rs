@@ -19,7 +19,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 25;
+pub(crate) const ABI: u64 = 26;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]
@@ -43,7 +43,6 @@ pub(crate) enum Call {
     View = 14,
     BufferView = 15,
     NewBuffer = 16,
-    #[cfg(all(test, macbox_dxc_metal))]
     ArchiveStats = 17,
     PollMouse = 18,
     PollGamepad = 19,
@@ -132,6 +131,9 @@ pub(crate) struct RtBuildArgs {
     pub(crate) instance_offset: u64,
     pub(crate) blas_handles_ptr: u64,
     pub(crate) blas_count: u64,
+    /// Optional `const u32*` of length `count` holding per-instance 24-bit
+    /// `InstanceContributionToHitGroupIndex` values for `IRRaytracingAccelerationStructureGPUHeader`.
+    pub(crate) contrib_ptr: u64,
     /// Bit 0: wait for completion; bit 1: allow refit.
     pub(crate) flags: u64,
     pub(crate) handle: u64,
@@ -229,6 +231,8 @@ pub(crate) struct InitArgs {
     pub(crate) working_set: u64,
     pub(crate) unified: u64,
     pub(crate) max_samplers: u64,
+    /// Test switches (bit 0: the next shard save fails once); zero otherwise.
+    pub(crate) test_hooks: u64,
     /// The pipeline cache folder (`MACBOX_METAL_CACHE`, else
     /// `MACBOX_CACHE_DIR`; a POSIX or Wine `Z:` path), NUL-ended; empty: none.
     pub(crate) cache: [u8; 1024],
@@ -279,7 +283,7 @@ pub(crate) struct ReleaseArgs {
 
 #[repr(C)]
 pub(crate) struct PipelineArgs {
-    /// 0: compute.
+    /// 0: compute; bit 32: keep its bounds checks.
     pub(crate) kind: u64,
     pub(crate) dxil: u64,
     pub(crate) len: u64,
@@ -435,7 +439,6 @@ pub(crate) struct SamplerArgs {
 
 /// The pipeline archive's counters (`archive_stats`); `flush` first waits
 /// for queued registrations and writes the shard if it changed.
-#[cfg(all(test, macbox_dxc_metal))]
 #[repr(C)]
 #[derive(Default, Clone, Copy, Debug)]
 pub(crate) struct ArchiveStatsArgs {

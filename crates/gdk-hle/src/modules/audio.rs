@@ -608,11 +608,7 @@ fn pump(context: Context, voice: &mut Voice) {
         let write = context.field(0, 27, 5) % size;
         let address = context.get(7) as usize + write as usize * BLOCK_BYTES;
         let written = with_heap_bytes(address as u32, BLOCK_BYTES, |out| {
-            for pair in out.as_chunks_mut::<2>().0 {
-                let sample = voice.pcm.pop_front().unwrap_or(0);
-                voice.trace.peak = voice.trace.peak.max(sample.saturating_abs());
-                pair.copy_from_slice(&sample.to_le_bytes());
-            }
+            write_pcm_block(&mut voice.pcm, &mut voice.trace.peak, out);
         });
         if written.is_none() {
             return;
@@ -629,6 +625,26 @@ fn pump(context: Context, voice: &mut Voice) {
             context.set_field(1, 31, 1, 0);
         }
     }
+}
+
+/// Takes one output block from the queue, using its two contiguous runs.
+fn write_pcm_block(pcm: &mut VecDeque<i16>, peak: &mut i16, out: &mut [u8]) {
+    let samples = pcm.len().min(SAMPLES_PER_BLOCK);
+    let (front, back) = pcm.as_slices();
+    let front = &front[..samples.min(front.len())];
+    let back = &back[..samples - front.len()];
+    let (out, silence) = out.split_at_mut(samples * 2);
+    let (out_front, out_back) = out.as_chunks_mut::<2>().0.split_at_mut(front.len());
+    let mut loudest = *peak;
+    for (input, output) in [(front, out_front), (back, out_back)] {
+        for (&sample, bytes) in input.iter().zip(output) {
+            *bytes = sample.to_le_bytes();
+            loudest = loudest.max(sample.saturating_abs());
+        }
+    }
+    *peak = loudest;
+    silence.fill(0);
+    drop(pcm.drain(..samples));
 }
 
 /// Decodes the next frame of the current input into `voice.pcm`; false

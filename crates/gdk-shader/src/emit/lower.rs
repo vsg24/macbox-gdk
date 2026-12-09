@@ -36,6 +36,7 @@ mod known;
 pub(crate) mod lds_order;
 pub(crate) mod lds_rounds;
 mod mac;
+mod mask_skip;
 mod mesh;
 mod paired;
 mod quad_swap;
@@ -191,6 +192,8 @@ pub(crate) struct Lowered {
     /// title-memory page table, one entry per load.
     #[cfg(test)]
     pub raw_loads: [Vec<usize>; 2],
+    #[cfg(test)]
+    pub guarded_half_decodes: usize,
     /// Mac: the written raw buffer loads' offset (where a constant) and
     /// mask of the dwords each reads.
     #[cfg(test)]
@@ -252,6 +255,43 @@ thread_local! {
     pub(crate) static MARK_SHOWN: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
+thread_local! {
+    /// While [`half_local_reads`] runs: the half-local reads of the
+    /// lowering under way.
+    static LOCAL_READS: std::cell::RefCell<Option<Vec<LocalRead>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// A read across the halves answered from the reader's own half
+/// ([`Lower::same_half`] with half-local reads).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LocalRead {
+    /// The IR block it is in.
+    pub block: usize,
+    /// It reads another lane's value (a first lane, a lane by number) that
+    /// may differ between the halves: the half's own answer can be wrong in
+    /// every lane of a half. A lane mask's own half holds that half's lanes
+    /// exactly, and a reduction or a value every lane holds alike is not one.
+    pub value: bool,
+}
+
+/// Runs `lowering` (of one program, on this thread) and returns, with what
+/// it returns, each read across the halves it answered from the reader's
+/// own half: what `emit::walk` weighs an opened form by.
+pub(crate) fn half_local_reads<T>(lowering: impl FnOnce() -> T) -> (T, Vec<LocalRead>) {
+    LOCAL_READS.set(Some(Vec::new()));
+    let made = lowering();
+    (made, LOCAL_READS.take().unwrap_or_default())
+}
+
+/// Notes a half-local read for [`half_local_reads`].
+fn note_local_read(read: LocalRead) {
+    LOCAL_READS.with_borrow_mut(|v| {
+        if let Some(v) = v {
+            v.push(read);
+        }
+    });
+}
+
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
     lower_with(parts, None, None)
@@ -266,6 +306,12 @@ pub(crate) fn lower_with(
     // What every retry would work out again from the program alone.
     let kept = exchange::Kept::default();
     loop {
+        // Only the attempt that is kept counts.
+        LOCAL_READS.with_borrow_mut(|v| {
+            if let Some(v) = v {
+                v.clear();
+            }
+        });
         // Tests: a fresh one for each retry, as before it was kept.
         #[cfg(test)]
         let fresh = FRESH_KEPT.get().then(exchange::Kept::default);
@@ -288,6 +334,34 @@ pub(crate) fn lower_with(
             Err(Stop::Fail(e)) => return Err(e),
         }
     }
+}
+
+/// Per value, the block writing it (the last such block, a phi's counting),
+/// and the first instruction of that block writing it ([`Lower::def_site`]).
+fn def_sites(p: &Program) -> (Map<Value, usize>, Map<Value, usize>) {
+    let block: Map<Value, usize> = p
+        .blocks
+        .iter()
+        .enumerate()
+        .flat_map(|(b, block)| {
+            block
+                .insts
+                .iter()
+                .flat_map(move |i| i.writes.iter().map(move |w| (w.1, b)))
+                .chain(block.phis.iter().map(move |phi| (phi.value, b)))
+        })
+        .collect();
+    let mut index = Map::default();
+    for (b, blk) in p.blocks.iter().enumerate() {
+        for (i, inst) in blk.insts.iter().enumerate() {
+            for w in &inst.writes {
+                if block.get(&w.1) == Some(&b) {
+                    index.entry(w.1).or_insert(i);
+                }
+            }
+        }
+    }
+    (block, index)
 }
 
 const TWO_PI: f32 = std::f32::consts::TAU;
@@ -382,6 +456,7 @@ struct Lower<'a> {
     /// Float constants and values from integers the lowering made
     /// ([`Mac::fast_math`]).
     known: fast_math::Known,
+    mask_uses: std::cell::OnceCell<unused_masks::MaskUses>,
     ray_queries: Map<u32, rayquery::OpenQuery>,
     ray_query_pool: Map<u32, V>,
     /// Values (missing in `vals`) whose low 16 bits are known: a 16-bit
@@ -526,7 +601,10 @@ struct Lower<'a> {
     /// with another) would otherwise recurse until the stack overflows.
     balloting: Set<Value>,
     /// Block writing each value.
-    def_block: Map<Value, usize>,
+    def_block: &'a Map<Value, usize>,
+    /// Per value, the first instruction of its [`Lower::def_block`] that
+    /// writes it (none for a phi).
+    def_index: &'a Map<Value, usize>,
     /// IR block being lowered.
     cur_ir: usize,
     /// Whole-wave sections by block and start index.
@@ -954,7 +1032,11 @@ impl<'a> Lower<'a> {
                                 if matches!(v.src.first(), Some(&Operand::Vector { reg, .. })
                                     if !i.read(Reg::V(reg)).is_some_and(|val| {
                                         computed_alike
-                                            .get_or_insert_with(|| halves::lane_uniform(x))
+                                            .get_or_insert_with(|| {
+                                                kept.alike
+                                                    .get_or_init(|| halves::lane_uniform(x))
+                                                    .clone()
+                                            })
                                             .contains(&val)
                                     }))
                         )
@@ -1012,7 +1094,13 @@ impl<'a> Lower<'a> {
                 // across 32-lane host waves (`uav_order`; trustno1),
                 // counted for the log, ordered with `halves_order`.
                 let order = uav_order::applies(x)
-                    .then(|| uav_order::analyze(p, x.st, x.native, x.res, &split_barriers))
+                    .then(|| {
+                        kept.uav_order
+                            .get_or_init(|| {
+                                uav_order::analyze(p, x.st, x.native, x.res, &split_barriers)
+                            })
+                            .clone()
+                    })
                     .flatten();
                 uav_order::note(order.as_ref());
                 // Ordered with group barriers that fence UAVs too (title memory
@@ -1026,6 +1114,7 @@ impl<'a> Lower<'a> {
                 }
             }
         }
+        let defs = kept.defs.get_or_init(|| def_sites(p));
         let mut no_barrier = Set::default();
         if let StageIo::Ms(ms) = &x.native.io {
             s.prims = x.prims.clone();
@@ -1093,6 +1182,7 @@ impl<'a> Lower<'a> {
             vals: Map::default(),
             floats: Map::default(),
             known: Default::default(),
+            mask_uses: Default::default(),
             ray_queries: Map::default(),
             ray_query_pool: Map::default(),
             low16: Map::default(),
@@ -1148,11 +1238,17 @@ impl<'a> Lower<'a> {
             halves_refused,
             relabelled: None,
             exchange: Default::default(),
-            step: if halves { in_step(p, x.st) } else { Vec::new() },
+            step: if halves {
+                kept.step.get_or_init(|| in_step(p, x.st)).clone()
+            } else {
+                Vec::new()
+            },
             half_words: None,
             level: 0,
             alike: if halves {
-                computed_alike.unwrap_or_else(|| halves::lane_uniform(x))
+                computed_alike.unwrap_or_else(|| {
+                    kept.alike.get_or_init(|| halves::lane_uniform(x)).clone()
+                })
             } else {
                 HashSet::new()
             },
@@ -1172,18 +1268,8 @@ impl<'a> Lower<'a> {
             ballots: Map::default(),
             half_ballots: Map::default(),
             balloting: Set::default(),
-            def_block: p
-                .blocks
-                .iter()
-                .enumerate()
-                .flat_map(|(b, block)| {
-                    block
-                        .insts
-                        .iter()
-                        .flat_map(move |i| i.writes.iter().map(move |w| (w.1, b)))
-                        .chain(block.phis.iter().map(move |phi| (phi.value, b)))
-                })
-                .collect(),
+            def_block: &defs.0,
+            def_index: &defs.1,
             cur_ir: 0,
             sections: HashMap::new(),
             section_out: Set::default(),
@@ -2091,6 +2177,8 @@ impl<'a> Lower<'a> {
             early_depth_stencil: self.s.flags & flags::EARLY_DEPTH_STENCIL != 0,
             #[cfg(test)]
             raw_loads,
+            #[cfg(test)]
+            guarded_half_decodes: self.s.m.guarded_call_count("dx.op.legacyF16ToF32"),
             #[cfg(test)]
             raw_load_args,
             dxil: {
@@ -4982,6 +5070,25 @@ impl<'a> Lower<'a> {
                 let m = self.s.m.bin(c, Bin::Sub, m, one);
                 (self.s.m.bin(c, Bin::Shl, m, b), None)
             }
+            "s_pack_ll_b32_b16" | "s_pack_lh_b32_b16" | "s_pack_hh_b32_b16" => {
+                // D = {S1 half, S0 half}, `ll`/`lh`/`hh` naming the S0 and S1
+                // halves (RDNA2 ISA, SOP2 opcodes 50-52); no SCC.
+                let (a, b) = (src32(self, 0)?, src32(self, 1)?);
+                let k16 = self.s.m.i32(16);
+                let a = if name == "s_pack_hh_b32_b16" {
+                    self.s.m.bin(c, Bin::LShr, a, k16)
+                } else {
+                    let low = self.s.m.i32(0xFFFF);
+                    self.s.m.bin(c, Bin::And, a, low)
+                };
+                let b = if name == "s_pack_ll_b32_b16" {
+                    self.s.m.bin(c, Bin::Shl, b, k16)
+                } else {
+                    let high = self.s.m.i32(0xFFFF_0000);
+                    self.s.m.bin(c, Bin::And, b, high)
+                };
+                (self.s.m.bin(c, Bin::Or, a, b), None)
+            }
             _ => return Err(name),
         };
         self.set(lo, Val::I32(r));
@@ -5244,7 +5351,7 @@ impl<'a> Lower<'a> {
     // dwords (addresses, formats, tiling) have no host value: reading them
     // stops the program.
     fn descriptor_data(&mut self, inst: &Inst, site: Site) -> Result<(), Why> {
-        const OTHER: Why = "a descriptor's address or format read as data";
+        const OTHER: Why = DESCRIPTOR_WORD;
         let Fields::Smem {
             data: Some(Operand::Scalar { code, .. }),
             ..
@@ -5264,19 +5371,19 @@ impl<'a> Lower<'a> {
         // read only as data takes it from a load of the same descriptor that
         // the program uses (the compiler loads a descriptor again rather than
         // keep it, and queries sizes in loops of their own).
-        let use_of = |site: Site| {
-            self.x
-                .res
-                .descriptors
-                .iter()
-                .filter(|d| d.role == Role::Resource)
-                .find_map(|d| {
-                    d.source.leaves().into_iter().find_map(|l| match *l {
-                        Source::Loaded { load, first } if load == site => Some((d.site, first)),
-                        _ => None,
-                    })
-                })
-        };
+        let (kept, res) = (self.kept, self.x.res);
+        let uses = kept.loaded_uses.get_or_init(|| {
+            let mut uses = Map::default();
+            for d in res.descriptors.iter().filter(|d| d.role == Role::Resource) {
+                for l in d.source.leaves() {
+                    if let Source::Loaded { load, first } = *l {
+                        uses.entry(load).or_insert((d.site, first));
+                    }
+                }
+            }
+            uses
+        });
+        let use_of = |site: Site| uses.get(&site).copied();
         // The VGPR a waterfall loop reads the first lane of.
         let lane_source = |v: Value| {
             let i = self.def_inst(v)?;
@@ -5339,7 +5446,7 @@ impl<'a> Lower<'a> {
                     (11 | u, 0)
                 };
                 if used.is_some_and(|u| u.kind == ResourceType::Cbv) {
-                    return Err("a constant buffer's descriptor read as data");
+                    return Err(CBV_DESCRIPTOR_WORD);
                 }
                 (props, None)
             }
@@ -5370,7 +5477,11 @@ impl<'a> Lower<'a> {
                 .filter(|k| matches!(k.wrapping_sub(u32::from(first)), 1 | 2 | 4))
                 .filter_map(|k| inst.write(Reg::S(code + k as u8)))
                 .collect();
-            if mac::read_as_numbers(self.x.p, &sizes) {
+            let p = self.x.p;
+            let numbers = *(self.kept.numbers.borrow_mut())
+                .entry(sizes)
+                .or_insert_with_key(|sizes| mac::read_as_numbers(p, sizes));
+            if numbers {
                 mac::note_uav_size_query(false);
             }
         }
@@ -7763,9 +7874,7 @@ impl<'a> Lower<'a> {
                             let r = self.read_lane_across(a, lane)?;
                             return int(self, r);
                         }
-                        self.same_half(
-                            "a lane read that may cross 32-lane halves (wave64 on a 32-lane host)",
-                        )?;
+                        self.same_half(halves::LANE_ACROSS)?;
                     }
                 }
                 let lane = self.own_half_lane(lane);
@@ -7882,7 +7991,11 @@ impl<'a> Lower<'a> {
                         let r = self.first_lane_across(a)?;
                         return int(self, r);
                     }
-                    self.same_half(halves::FIRST_ACROSS)?;
+                    // A texel every lane loads alike is the same first lane
+                    // in either half (local fix, `emit::walk`).
+                    let texel = matches!(v.src.first(), Some(&Operand::Vector { reg, .. })
+                        if inst.read(Reg::V(reg)).is_some_and(|x| self.alike_texel(x)));
+                    self.same_half_as(halves::FIRST_ACROSS, !texel)?;
                 }
                 let a = s(self, 0)?;
                 // shortcut: without console lanes, the first lane of the host
@@ -10686,6 +10799,13 @@ impl<'a> Lower<'a> {
         let Operand::Vector { reg, .. } = *data else {
             return Err("an image result");
         };
+        // The level's size: a texel outside reads 0 (the border), and is
+        // not loaded: D3D12 gives 0 for a load outside, but Metal leaves it
+        // undefined, so the footprint of a box at a screen edge read
+        // whatever lay past the level (occlusion culling that changed from
+        // frame to frame at the edges).
+        let bounds = true;
+        let size = [self.s.m.extract(c, d, 0), self.s.m.extract(c, d, 1)];
         for (k, (x, y)) in [
             (first[0], next[1]),
             (next[0], next[1]),
@@ -10695,6 +10815,15 @@ impl<'a> Lower<'a> {
         .into_iter()
         .enumerate()
         {
+            let (x, y, inside) = if bounds {
+                // Unsigned compare: negative coordinates are outside too.
+                let ix = self.s.m.cmp(c, pred::IULT, x, size[0]);
+                let iy = self.s.m.cmp(c, pred::IULT, y, size[1]);
+                let inside = self.s.m.bin(c, Bin::And, ix, iy);
+                (self.s.m.select(c, inside, x, zero), self.s.m.select(c, inside, y, zero), Some(inside))
+            } else {
+                (x, y, None)
+            };
             let args = [h, level, x, y, iu, iu, iu, iu];
             let r = self.s.op(
                 c,
@@ -10706,6 +10835,10 @@ impl<'a> Lower<'a> {
             );
             let v = self.s.m.extract(c, r, dmask.trailing_zeros());
             let v = self.as_int(v);
+            let v = match inside {
+                Some(inside) => self.s.m.select(c, inside, v, zero),
+                None => v,
+            };
             self.write(inst, Reg::V(reg + k as u8), v, guard);
         }
         Ok(())
@@ -11285,15 +11418,27 @@ impl<'a> Lower<'a> {
     /// console compiler's flag after a join (`if (c) { x = load; f = .. }
     /// if (f) use(x)`, with `f` 0 on the other path), where the register
     /// that holds `x` holds a stale value, often a lane mask, on that path.
+    ///
+    /// The program alone decides it: kept across retries.
     fn dead_on_edge(&self, b: usize, n: usize, reg: Reg) -> bool {
+        if let Some(&dead) = self.kept.dead.borrow().get(&(b, n, reg)) {
+            return dead;
+        }
+        let dead = self.dead_on_edge_walk(b, n, reg);
+        self.kept.dead.borrow_mut().insert((b, n, reg), dead);
+        dead
+    }
+
+    /// [`Self::dead_on_edge`], worked out.
+    fn dead_on_edge_walk(&self, b: usize, n: usize, reg: Reg) -> bool {
         let p = self.x.p;
         let st = self.x.st;
         // Values computed from the stale one on some path followed.
-        let mut tainted = HashSet::new();
-        let mut work = vec![(b, n, HashMap::new(), BTreeSet::from([reg]))];
+        let mut tainted = Set::default();
+        let mut work = vec![(b, n, Map::default(), BTreeSet::from([reg]))];
         // Per block reached and registers holding tainted values on entry:
         // the phi values known there, over the paths so far.
-        let mut at: HashMap<(usize, BTreeSet<Reg>), HashMap<Value, u32>> = HashMap::new();
+        let mut at: Map<(usize, BTreeSet<Reg>), Map<Value, u32>> = Map::default();
         let mut visits = 0;
         while let Some((b, n, mut env, mut regs)) = work.pop() {
             let block = &p.blocks[b];
@@ -11315,15 +11460,14 @@ impl<'a> Lower<'a> {
             }
             let key = (b, regs.clone());
             if let Some(old) = at.get(&key) {
-                let agreed: HashMap<Value, u32> = old
+                if old.iter().all(|(v, k)| env.get(v) == Some(k)) {
+                    continue;
+                }
+                env = old
                     .iter()
                     .filter(|&(v, k)| env.get(v) == Some(k))
                     .map(|(&v, &k)| (v, k))
                     .collect();
-                if agreed.len() == old.len() {
-                    continue;
-                }
-                env = agreed;
             }
             at.insert(key, env.clone());
             visits += 1;
@@ -11384,7 +11528,7 @@ impl<'a> Lower<'a> {
                     taken,
                     not_taken,
                 } => {
-                    let (no, yes) = self.can_be(when, &env, &mut HashMap::new());
+                    let (no, yes) = self.can_be(when, &env, &mut Map::default());
                     !(no && yes && self.touches(when, &env, &tainted))
                         && (!yes || go(taken, env.clone(), regs.clone()))
                         && (!no || go(not_taken, env, regs))
@@ -11399,9 +11543,9 @@ impl<'a> Lower<'a> {
 
     /// Whether deciding `b`, given the values in `env`, may test an atom
     /// of a `tainted` value.
-    fn touches(&self, b: Bool, env: &HashMap<Value, u32>, tainted: &HashSet<Value>) -> bool {
+    fn touches(&self, b: Bool, env: &Map<Value, u32>, tainted: &Set<Value>) -> bool {
         let mut stack = vec![b];
-        let mut seen = HashSet::new();
+        let mut seen = Set::default();
         while let Some(b) = stack.pop() {
             let Some((atom, lo, hi)) = self.x.st.bools.node(b) else {
                 continue;
@@ -11433,8 +11577,8 @@ impl<'a> Lower<'a> {
     fn can_be(
         &self,
         b: Bool,
-        env: &HashMap<Value, u32>,
-        memo: &mut HashMap<Bool, (bool, bool)>,
+        env: &Map<Value, u32>,
+        memo: &mut Map<Bool, (bool, bool)>,
     ) -> (bool, bool) {
         if b == Bool::TRUE || b == Bool::FALSE {
             return (b == Bool::FALSE, b == Bool::TRUE);
@@ -11463,12 +11607,8 @@ impl<'a> Lower<'a> {
     /// The block, instruction index, and instruction writing `v`.
     fn def_site(&self, v: Value) -> Option<(usize, usize, &'a Inst)> {
         let b = *self.def_block.get(&v)?;
-        let (i, inst) = self.x.p.blocks[b]
-            .insts
-            .iter()
-            .enumerate()
-            .find(|(_, inst)| inst.writes.iter().any(|w| w.1 == v))?;
-        Some((b, i, inst))
+        let i = *self.def_index.get(&v)?;
+        Some((b, i, &self.x.p.blocks[b].insts[i]))
     }
 
     /// The instruction writing `v`.
@@ -11478,7 +11618,7 @@ impl<'a> Lower<'a> {
 
     /// The constant `v` holds, `env` giving phi values: unguarded moves of
     /// unmodified constants.
-    fn konst(&self, env: &HashMap<Value, u32>, v: Value) -> Option<u32> {
+    fn konst(&self, env: &Map<Value, u32>, v: Value) -> Option<u32> {
         if let Some(&k) = env.get(&v) {
             return Some(k);
         }
@@ -11507,7 +11647,7 @@ impl<'a> Lower<'a> {
         self.konst_operand(env, inst, op)
     }
 
-    fn konst_operand(&self, env: &HashMap<Value, u32>, inst: &Inst, op: &Operand) -> Option<u32> {
+    fn konst_operand(&self, env: &Map<Value, u32>, inst: &Inst, op: &Operand) -> Option<u32> {
         match *op {
             Operand::Const(c) => crate::resource::inline(c),
             Operand::Literal(x) => Some(x),
@@ -11521,7 +11661,7 @@ impl<'a> Lower<'a> {
 
     /// The lane's bit of the 32-bit integer compare writing `v` (a VALU
     /// result before EXEC masking, or SCC), when its operands are constants.
-    fn compared(&self, env: &HashMap<Value, u32>, v: Value) -> Option<bool> {
+    fn compared(&self, env: &Map<Value, u32>, v: Value) -> Option<bool> {
         let inst = self.def_inst(v)?;
         let name = inst.name();
         let rest = ["v_cmpx_", "v_cmp_", "s_cmp_"]
@@ -11555,6 +11695,21 @@ impl<'a> Lower<'a> {
             ("ge", "i32") => sa >= sb,
             _ => return None,
         })
+    }
+
+    /// [`Self::live_edges`], kept across retries: the program and the phis
+    /// read decide it, and a retry often reads the same phis.
+    fn live_edges_kept(&self) -> Set<(Value, usize)> {
+        let mut read: Vec<Value> = self.read_phis.iter().copied().collect();
+        read.sort_unstable();
+        if let Some((was, live)) = &*self.kept.live.borrow()
+            && *was == read
+        {
+            return live.clone();
+        }
+        let live = self.live_edges();
+        *self.kept.live.borrow_mut() = Some((read, live.clone()));
+        live
     }
 
     /// The incoming edges (phi, predecessor index) over which a value can
@@ -11795,7 +11950,7 @@ impl<'a> Lower<'a> {
 
     fn fill_phis(&mut self) -> Result<(), Stop> {
         let p = self.x.p;
-        let live = self.live_edges();
+        let live = self.live_edges_kept();
         for (v, b, i) in std::mem::take(&mut self.data_phis) {
             let phi = &p.blocks[b].phis[i];
             let bit = phi.reg == Reg::Scc;
@@ -11877,6 +12032,39 @@ impl<'a> Lower<'a> {
                     // A mask nothing else read as one (`Structured::joined`).
                     (None, _) => match self.x.st.joined.get(&arg) {
                         Some(&m) => self.boolean(m, qb).map_err(|w| unsupported(offset, w))?,
+                        None if self.x.native.stage == HwStage::Cs && !self.x.native.wave64
+                            && self.unused_mask_input(b, n, phi.value) =>
+                        {
+                            self.s.m.bool(false)
+                        }
+                        // Data joined with masks where lanes take different
+                        // edges, every mask edge leaving out the lanes that
+                        // skipped the code writing it: their bit is 0.
+                        None if !self.uniform_join(b)
+                            && self.no_mask_lane_skipped(b, &phi.args, n) =>
+                        {
+                            self.s.m.bool(false)
+                        }
+                        // Otherwise, with console lanes, the lane's own bit of
+                        // the number, as where the wave takes one edge. A
+                        // mask held as a number (popped from memory) is
+                        // exact; other data is a reused register whose value
+                        // the compiler merges for no lane, so any bit will do.
+                        None if let Some(&Val::I32(word)) = self.vals.get(&arg)
+                            && self.console_lanes
+                            && !self.x.native.wave64 =>
+                        {
+                            self.lane_bit(qb, word, None)
+                        }
+                        // A descriptor's dword in a reused register is no
+                        // mask: the compiler merges none for these lanes.
+                        None if matches!(
+                            self.vals.get(&arg),
+                            Some(&Val::Missing(w)) if w == DESCRIPTOR_WORD || w == CBV_DESCRIPTOR_WORD
+                        ) =>
+                        {
+                            self.s.m.bool(false)
+                        }
                         None => return Err(unsupported(offset, UNTRACKED)),
                     },
                 };
@@ -11888,200 +12076,15 @@ impl<'a> Lower<'a> {
     }
 }
 
+/// What a descriptor's address or format dword holds as data.
+const DESCRIPTOR_WORD: Why = "a descriptor's address or format read as data";
+/// What a constant buffer's descriptor dword holds as data.
+const CBV_DESCRIPTOR_WORD: Why = "a constant buffer's descriptor read as data";
+
+mod int_consumers;
+use int_consumers::{ValueReaders, is_int_only_consumer, is_type_neutral_passthrough};
+
+mod unused_masks;
+
 #[cfg(test)]
 mod tests;
-
-struct ValueReaders {
-    phis: Map<Value, Vec<Value>>,
-    insts: Map<Value, Vec<Site>>,
-}
-
-impl ValueReaders {
-    fn build(p: &Program) -> Self {
-        let mut phis: Map<Value, Vec<Value>> = Map::default();
-        let mut insts: Map<Value, Vec<Site>> = Map::default();
-        for (b, block) in p.blocks.iter().enumerate() {
-            for phi in &block.phis {
-                for &arg in &phi.args {
-                    phis.entry(arg).or_default().push(phi.value);
-                }
-            }
-            for (i, inst) in block.insts.iter().enumerate() {
-                for &(_, v) in &inst.reads {
-                    insts.entry(v).or_default().push((b, i));
-                }
-            }
-        }
-        Self { phis, insts }
-    }
-}
-
-fn operand_has_reg(op: Operand, r: Reg) -> bool {
-    match (op, r) {
-        (Operand::Vector { reg, dwords }, Reg::V(v)) => {
-            v >= reg && v < reg.saturating_add(dwords)
-        }
-        (Operand::Scalar { code, dwords }, Reg::S(s)) => {
-            s >= code && s < code.saturating_add(dwords)
-        }
-        _ => false,
-    }
-}
-
-fn is_type_neutral_passthrough(u: &Inst, regs: &[Reg]) -> bool {
-    let name = u.name();
-    match &u.fields {
-        Fields::Valu(v) => {
-            if v.abs != 0 || v.neg != 0 || v.neg_hi != 0 || v.clamp || v.omod != 0 {
-                return false;
-            }
-            if name == "v_readlane_b32" {
-                return v.src.first().is_some_and(|&s0| {
-                    regs.iter().all(|&r| operand_has_reg(s0, r))
-                }) && !v.src.get(1).is_some_and(|&s1| {
-                    regs.iter().any(|&r| operand_has_reg(s1, r))
-                });
-            }
-            matches!(
-                name,
-                "v_mov_b32"
-                    | "v_cndmask_b32"
-                    | "v_readfirstlane_b32"
-                    | "v_and_b32"
-                    | "v_or_b32"
-                    | "v_xor_b32"
-                    | "v_not_b32"
-                    | "v_or3_b32"
-            )
-        }
-        Fields::Sop { .. } => matches!(
-            name,
-            "s_mov_b32"
-                | "s_cmov_b32"
-                | "s_cselect_b32"
-                | "s_and_b32"
-                | "s_or_b32"
-                | "s_xor_b32"
-                | "s_not_b32"
-        ),
-        _ => false,
-    }
-}
-
-fn is_int_only_consumer(u: &Inst, regs: &[Reg]) -> bool {
-    let name = u.name();
-    match &u.fields {
-        Fields::Valu(v) => {
-            if v.abs != 0 || v.neg != 0 || v.neg_hi != 0 || v.clamp || v.omod != 0 {
-                return false;
-            }
-            if name == "v_readlane_b32" {
-                return v.src.get(1).is_some_and(|&s1| {
-                    regs.iter().all(|&r| operand_has_reg(s1, r))
-                }) && !v.src.first().is_some_and(|&s0| {
-                    regs.iter().any(|&r| operand_has_reg(s0, r))
-                });
-            }
-            const INT_SUFFIXES: &[&str] = &[
-                "_u32", "_i32", "_u16", "_i16", "_u24", "_i24", "_u8", "_i8", "_u64", "_i64",
-                "_ubyte0", "_ubyte1", "_ubyte2", "_ubyte3",
-            ];
-            if INT_SUFFIXES.iter().any(|s| name.ends_with(s)) {
-                return true;
-            }
-            matches!(
-                name,
-                "v_lshlrev_b32"
-                    | "v_lshlrev_b16"
-                    | "v_lshlrev_b64"
-                    | "v_lshrrev_b32"
-                    | "v_lshrrev_b16"
-                    | "v_lshrrev_b64"
-                    | "v_lshl_or_b32"
-                    | "v_and_or_b32"
-                    | "v_bfi_b32"
-                    | "v_bfm_b32"
-                    | "v_bfrev_b32"
-                    | "v_ffbl_b32"
-                    | "v_bcnt_u32_b32"
-                    | "v_alignbit_b32"
-                    | "v_alignbyte_b32"
-                    | "v_perm_b32"
-            )
-        }
-        Fields::Sop { .. } => {
-            const SOP_INT_SUFFIXES: &[&str] = &["_u32", "_i32", "_u64", "_i64"];
-            if SOP_INT_SUFFIXES.iter().any(|s| name.ends_with(s)) {
-                return true;
-            }
-            matches!(
-                name,
-                "s_lshl_b32"
-                    | "s_lshr_b32"
-                    | "s_lshl_b64"
-                    | "s_lshr_b64"
-                    | "s_bitcmp0_b32"
-                    | "s_bitcmp1_b32"
-                    | "s_bitset0_b32"
-                    | "s_bitset1_b32"
-                    | "s_ff0_i32_b32"
-                    | "s_ff1_i32_b32"
-                    | "s_bcnt0_i32_b32"
-                    | "s_bcnt1_i32_b32"
-                    | "s_flbit_i32_b32"
-            )
-        }
-        Fields::Image {
-            addr,
-            data,
-            rsrc,
-            sampler,
-            ..
-        } => {
-            (matches!(name, "image_load" | "image_load_mip" | "image_store")
-                || name.starts_with("image_atomic_"))
-                && regs.iter().all(|&r| {
-                    addr.iter().any(|&a| operand_has_reg(a, r))
-                        && !operand_has_reg(*data, r)
-                        && !operand_has_reg(*rsrc, r)
-                        && !sampler.is_some_and(|s| operand_has_reg(s, r))
-                })
-        }
-        Fields::Buffer {
-            addr,
-            soffset,
-            data,
-            rsrc,
-            ..
-        } => regs.iter().all(|&r| {
-            (operand_has_reg(*addr, r) || operand_has_reg(*soffset, r))
-                && !data.is_some_and(|d| operand_has_reg(d, r))
-                && !operand_has_reg(*rsrc, r)
-        }),
-        Fields::Ds { addr, data, .. } => regs.iter().all(|&r| {
-            addr.is_some_and(|a| operand_has_reg(a, r))
-                && !data.iter().any(|&d| operand_has_reg(d, r))
-        }),
-        Fields::Smem {
-            soffset,
-            base,
-            data,
-            ..
-        } => regs.iter().all(|&r| {
-            operand_has_reg(*soffset, r)
-                && !operand_has_reg(*base, r)
-                && !data.is_some_and(|d| operand_has_reg(d, r))
-        }),
-        Fields::Flat {
-            addr,
-            saddr,
-            data,
-            ..
-        } => regs.iter().all(|&r| {
-            (addr.is_some_and(|a| operand_has_reg(a, r))
-                || saddr.is_some_and(|s| operand_has_reg(s, r)))
-                && !data.is_some_and(|d| operand_has_reg(d, r))
-        }),
-        _ => false,
-    }
-}

@@ -436,15 +436,88 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
     let seen = Mutex::new(HashSet::new());
     // Containers already cached, translated now, refused now.
     let counts = [const { AtomicUsize::new(0) }; 3];
+    let mut files: Vec<PathBuf> = Vec::new();
     for root in &paths {
         for entry in walkdir::WalkDir::new(root)
             .into_iter()
             .filter_map(Result::ok)
         {
-            if !entry.file_type().is_file() || entry.metadata().map_or(0, |m| m.len()) > MAX_FILE {
-                continue;
+            if entry.file_type().is_file() && entry.metadata().map_or(0, |m| m.len()) <= MAX_FILE {
+                files.push(entry.into_path());
             }
-            let Ok(data) = std::fs::read(entry.path()) else {
+        }
+    }
+    if files.len() > 1 {
+        let next_file = AtomicUsize::new(0);
+        let total = files.len();
+        std::thread::scope(|s| {
+            let workers: Vec<_> = (0..threads.min(total))
+                .map(|_| {
+                    s.spawn(|| {
+                        while let Some(path) =
+                            files.get(next_file.fetch_add(1, Ordering::Relaxed))
+                        {
+                            let Ok(data) = std::fs::read(path) else {
+                                continue;
+                            };
+                            for job in sources(&data) {
+                                let Some(bytes) = job.bytes() else { continue };
+                                let size = bytes.get(0x18..0x1c).map_or(0, |b| {
+                                    u32::from_le_bytes(b.try_into().expect("4")) as usize
+                                });
+                                let container = &bytes[..size.min(bytes.len())];
+                                let hash = blake3::hash(container);
+                                if !lock(&seen).insert(hash) {
+                                    continue;
+                                }
+                                let one = std::time::Instant::now();
+                                let (done, cached) =
+                                    gdk_gpu::shader_cache::host_shader(container);
+                                let k = if cached {
+                                    0
+                                } else if done.is_ok() {
+                                    1
+                                } else {
+                                    2
+                                };
+                                counts[k].fetch_add(1, Ordering::Relaxed);
+                                tracing::debug!(
+                                    hash = %&hash.to_hex()[..16],
+                                    ms = one.elapsed().as_millis() as u64,
+                                    cached,
+                                    ok = done.is_ok(),
+                                    "warm-up"
+                                );
+                            }
+                        }
+                    })
+                })
+                .collect();
+            let [c, t, r] = &counts;
+            report(
+                paths
+                    .first()
+                    .map(PathBuf::as_path)
+                    .unwrap_or_else(|| Path::new(".")),
+                total,
+                "shader files",
+                &next_file,
+                started,
+                &workers,
+                || {
+                    let n = |a: &AtomicUsize| a.load(Ordering::Relaxed);
+                    format!(
+                        "; {} cached, {} translated, {} refused",
+                        n(c),
+                        n(t),
+                        n(r)
+                    )
+                },
+            );
+        });
+    } else {
+        for path in &files {
+            let Ok(data) = std::fs::read(path) else {
                 continue;
             };
             let jobs = sources(&data);
@@ -489,7 +562,7 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
                     .collect();
                 let [c, t, r] = &counts;
                 report(
-                    entry.path(),
+                    path,
                     jobs.len(),
                     "containers",
                     &next,
@@ -680,7 +753,21 @@ fn translate(
                         ..Default::default()
                     };
                     let _ = (emit::uav_size_queries(), emit::code_table_loads());
+                    // Local fix: `MACBOX_WALK_PARTIAL` (`auto`, or `all`) as `run` takes it.
+                    let _ = emit::walk_partial_kept();
+                    emit::set_walk_partial(match std::env::var("MACBOX_WALK_PARTIAL").as_deref().map(str::trim) {
+                        Ok("all") => 1,
+                        Ok("auto") => 2,
+                        _ => 0,
+                    });
                     let emitted = emit::emit_with(&container, &p, &program, &s, &i, &r, marks);
+                    emit::set_walk_partial(0);
+                    if t.list && emit::walk_partial_kept() {
+                        t.lines.push(format!(
+                            "{}  opened in part: half-local reads left where no hand-over can go",
+                            label()
+                        ));
+                    }
                     let sizes = emit::uav_size_queries();
                     if t.list && emit::code_table_loads() > 0 {
                         t.lines.push(format!(

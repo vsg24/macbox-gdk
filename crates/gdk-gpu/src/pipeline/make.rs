@@ -322,7 +322,14 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
 /// The Metal pipeline (`MACBOX_GPU=metal`), queued on first use and waited for
 /// within the per-frame budget just like [`ready`].
 pub(crate) fn ready_metal(p: &Arc<Pending>) -> Option<&super::metal::MetalPipeline> {
+    let trace = crate::metal::frame_trace::counters().and_then(|counts| {
+        counts.pipeline_request();
+        p.made.get().is_none().then(|| (counts, Instant::now()))
+    });
     let _ = ready(p);
+    if let Some((counts, start)) = trace {
+        counts.pending_pipeline(start.elapsed());
+    }
     p.metal.get()?.as_ref()
 }
 
@@ -484,11 +491,20 @@ fn queue(p: Arc<Pending>, now: bool) {
         } else {
             // Below-normal background workers yield automatically to gameplay threads,
             // so on Metal scale up to all free cores (n - 1, capped at 16) for fast async shader compiles.
-            let max_workers = if crate::metal::on() { 16 } else { 8 };
-            std::thread::available_parallelism().map_or(2, |n| {
-                let want = if crate::metal::on() { n.get().saturating_sub(1) } else { n.get() * 2 / 3 };
-                want.clamp(2, max_workers)
-            })
+            // `MACBOX_PIPELINE_WORKERS` optionally overrides the worker count.
+            let env_workers = std::env::var("MACBOX_PIPELINE_WORKERS")
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .filter(|&n| n > 0);
+            if let Some(n) = env_workers {
+                n.clamp(1, 16)
+            } else {
+                let max_workers = if crate::metal::on() { 16 } else { 8 };
+                std::thread::available_parallelism().map_or(2, |n| {
+                    let want = if crate::metal::on() { n.get().saturating_sub(1) } else { n.get() * 2 / 3 };
+                    want.clamp(2, max_workers)
+                })
+            }
         };
         let name = if p.screen { "gdk-pipelines-screen" } else { "gdk-pipelines" };
         (0..n)

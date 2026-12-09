@@ -10,6 +10,7 @@
 mod bridge;
 pub mod bvh_builder;
 pub(crate) mod format;
+pub(crate) mod frame_trace;
 pub(crate) mod memory;
 pub(crate) mod pages;
 pub(crate) mod queue;
@@ -23,7 +24,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-#[cfg(all(test, macbox_dxc_metal))]
 use bridge::ArchiveStatsArgs;
 #[cfg(test)]
 use bridge::RegionArgs;
@@ -80,6 +80,16 @@ pub(crate) fn working_set() -> u64 {
     WORKING_SET.load(Ordering::Relaxed)
 }
 
+/// The bridge's test switches: a save of the pipeline archive fails once when
+/// `MACBOX_TEST_ARCHIVE_FAIL_SAVE` is set. Only in the test build.
+fn test_hooks() -> u64 {
+    #[cfg(test)]
+    if std::env::var_os("MACBOX_TEST_ARCHIVE_FAIL_SAVE").is_some() {
+        return 1;
+    }
+    0
+}
+
 fn make() -> Result<Metal, String> {
     let bridge = Bridge::load()?;
     // The pipeline cache folder, from this process's environment (Wine's
@@ -103,6 +113,7 @@ fn make() -> Result<Metal, String> {
         working_set: 0,
         unified: 0,
         max_samplers: 0,
+        test_hooks: test_hooks(),
         cache,
         name: [0; 64],
         err: [0; 128],
@@ -370,10 +381,10 @@ impl Metal {
     }
 
     /// A compute pipeline from a DXIL container that carries its root
-    /// signature.
-    pub(crate) fn compute_pipeline(&self, dxil: &[u8]) -> Result<ComputePipeline, String> {
+    /// signature; `bounds` keeps the converter's bounds checks at any `MACBOX_METAL_FAST_IR` level.
+    pub(crate) fn compute_pipeline(&self, dxil: &[u8], bounds: bool) -> Result<ComputePipeline, String> {
         let mut a = PipelineArgs {
-            kind: 0,
+            kind: u64::from(bounds) << 32,
             dxil: dxil.as_ptr() as u64,
             len: dxil.len() as u64,
             ok: 0,
@@ -527,7 +538,6 @@ impl Metal {
 
     /// The pipeline archive's counters; with `flush`, after queued
     /// registrations are in and the shard is written.
-    #[cfg(all(test, macbox_dxc_metal))]
     pub(crate) fn archive_stats(&self, flush: bool) -> ArchiveStatsArgs {
         let mut a = ArchiveStatsArgs { flush: u64::from(flush), ..Default::default() };
         // SAFETY: the entry's struct.
@@ -568,6 +578,8 @@ struct Presenting {
     fast_verify_frames: u64,
     cpu_ns: u64,
     since: Option<Instant>,
+    /// Each frame's time since the previous present, for the frame line.
+    times: crate::frame_times::FrameTimes,
     size: (u64, u64),
     /// The last present, the counters then, and the time the report after
     /// it took, for the long-frame line.
@@ -649,14 +661,36 @@ impl Metal {
         unsafe { self.bridge.call(Call::Present, &mut args) };
         let now = Instant::now();
         let sums = frame_sums();
-        if let Some(last) = p.last.replace(now)
-            && now - last > LONG_FRAME
+        let interval = p.last.replace(now).map(|last| now - last);
+        if let Some(counters) = frame_trace::counters() {
+            let sample = counters.take();
+            if let Some(interval) = interval {
+                let archive = self.archive_stats(false);
+                tracing::info!(
+                    frame,
+                    frame_us = interval.as_micros() as u64,
+                    list_calls = sample.list_calls,
+                    list_us = sample.list_us,
+                    pipeline_requests = sample.pipeline_requests,
+                    pipeline_pending = sample.pipeline_pending,
+                    pipeline_ready_us = sample.pipeline_ready_us,
+                    archive_hits_total = archive.hits,
+                    archive_misses_total = archive.misses,
+                    submit_calls = sample.submit_calls,
+                    submit_us = sample.submit_us,
+                    completed = self.completed(),
+                    "metal frame trace"
+                );
+            }
+        }
+        if let Some(interval) = interval
+            && interval > LONG_FRAME
             && queue::stats_timing_on()
         {
             let d = |i: usize| sums[i].saturating_sub(p.sums[i]) as f64;
             tracing::info!(
                 frame,
-                frame_ms = format_args!("{:.0}", (now - last).as_secs_f64() * 1e3),
+                frame_ms = format_args!("{:.0}", interval.as_secs_f64() * 1e3),
                 present_ms = format_args!("{:.1}", args.cpu_ns as f64 / 1e6),
                 report_ms = format_args!("{:.1}", p.report_ns as f64 / 1e6),
                 submit_idle_ms = format_args!("{:.1}", d(0) / 1e6),
@@ -674,6 +708,7 @@ impl Metal {
         (p.sums, p.report_ns) = (sums, 0);
         let since = *p.since.get_or_insert(now);
         p.frames += 1;
+        p.times.present(now);
         p.fast_verify_frames += u64::from(texture::advance_verify_mode(now));
         p.cpu_ns += args.cpu_ns;
         if args.ok != 0 {
@@ -686,6 +721,7 @@ impl Metal {
             FRAME_NS.store((seconds * 1e9 / frames) as u64, Ordering::Relaxed);
             let gpu_ms = GPU_NS.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
             let upload_ms = queue::take_upload_ns() as f64 / 1e6 / frames;
+            let times = p.times.summary();
             let (placed_sweeps, placed_sweep_ns) = crate::descriptor::metal::take_placed_sweeps();
             let (zero_page_hits, clean_plan_skips) = texture::take_verify_hits();
             let (bytes, wraps, ..) = memory::counts();
@@ -697,6 +733,11 @@ impl Metal {
                 frame,
                 fps = format_args!("{:.2}", frames / seconds),
                 frame_ms = format_args!("{:.1}", seconds * 1e3 / frames),
+                p50_ms = format_args!("{:.1}", times.p50_ms),
+                p95_ms = format_args!("{:.1}", times.p95_ms),
+                p99_ms = format_args!("{:.1}", times.p99_ms),
+                max_ms = format_args!("{:.1}", times.max_ms),
+                over_100ms = times.stalls,
                 gpu_ms = format_args!("{gpu_ms:.1}"),
                 upload_ms = format_args!("{upload_ms:.1}"),
                 present_ms = format_args!("{:.2}", p.cpu_ns as f64 / 1e6 / frames),
@@ -736,8 +777,10 @@ impl Metal {
                     watch = %crate::watch::frame_line(frames),
                     "metal cpu breakdown"
                 );
+                tracing::info!(frame, "{}", p.times.line());
             }
             (p.frames, p.cpu_ns, p.since) = (0, 0, Some(now));
+            p.times.clear();
             p.fast_verify_frames = 0;
             (p.sums, p.report_ns) = (frame_sums(), now.elapsed().as_nanos() as u64);
         }

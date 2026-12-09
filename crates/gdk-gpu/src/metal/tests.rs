@@ -136,7 +136,7 @@ fn pipeline_archive_shards_are_written_then_hit_and_their_failures_reported() {
         return;
     }
     let Some(m) = bridge(NAME) else { return };
-    match m.compute_pipeline(BINDING) {
+    match m.compute_pipeline(BINDING, false) {
         Ok(p) => m.release(p.handle),
         Err(e) if e.contains("MACBOX_MSC_LIB") => {
             println!("SKIPPED {NAME}: {e}");
@@ -147,19 +147,31 @@ fn pipeline_archive_shards_are_written_then_hit_and_their_failures_reported() {
     // Outside the source tree (and the Wine prefix inside it), unique per run.
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
     let root = format!(r"Z:\tmp\macbox-archive-test-{}-{nanos}", std::process::id());
-    let (good, blocked) = (format!(r"{root}\good"), format!(r"{root}\blocked"));
-    let cold = format!(r"{root}\cold");
-    for dir in [&good, &blocked, &cold] {
+    let (good, blocked, cold, replay) = (
+        format!(r"{root}\good"),
+        format!(r"{root}\blocked"),
+        format!(r"{root}\cold"),
+        format!(r"{root}\replay"),
+    );
+    for dir in [&good, &blocked, &cold, &replay] {
         std::fs::create_dir_all(dir).unwrap();
     }
     let exe = std::env::current_exe().unwrap();
     let mut outcome = Ok(());
-    for (phase, cache) in [("write", &good), ("read-only-hit", &good), ("read-only-miss", &cold), ("blocked", &blocked)] {
+    for (phase, cache) in [
+        ("write", &good),
+        ("read-only-hit", &good),
+        ("read-only-miss", &cold),
+        ("blocked", &blocked),
+        ("replay", &replay),
+        ("read-only-hit", &replay),
+    ] {
         let out = std::process::Command::new(&exe)
             .args(["--exact", &format!("metal::tests::{NAME}"), "--nocapture", "--test-threads=1"])
             .env(ARCHIVE_PHASE, phase)
             .env("MACBOX_METAL_CACHE", cache)
             .env("MACBOX_METAL_ARCHIVE_WRITE", if phase.starts_with("read-only") { "0" } else { "1" })
+            .envs((phase == "replay").then_some(("MACBOX_TEST_ARCHIVE_FAIL_SAVE", "1")))
             .output()
             .unwrap();
         let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
@@ -178,7 +190,7 @@ const ARCHIVE_PHASE: &str = "MACBOX_TEST_ARCHIVE_PHASE";
 /// One phase of the archive test, in a child process with its own cache.
 #[cfg(macbox_dxc_metal)]
 fn archive_phase(phase: &str) {
-    let draw = || draw_triangle("archive phase", false);
+    let draw = || draw_triangle("archive phase", false, None);
     let m = metal().expect("the child has the bridge");
     let cache = std::env::var("MACBOX_METAL_CACHE").unwrap();
     // The bridge's own folder in the cache (named for the GPU family).
@@ -224,6 +236,20 @@ fn archive_phase(phase: &str) {
             assert!(after.rename_failures + after.save_failures > 0, "the failed write went unreported: {after:?}");
             // Rendering goes on after the failure.
             draw();
+        }
+        "replay" => {
+            // The first shard save fails (the test switch), not transiently:
+            // the rescue path rebuilds the shard from the pending adds so the
+            // pipeline is not lost.
+            draw();
+            let after = m.archive_stats(true);
+            assert!(after.save_failures >= 1, "the failed save went unreported: {after:?}");
+            assert!(after.shards_written >= 1, "the pipeline was not rescued to a shard: {after:?}");
+            let rescued = [shard, folder.join("pipelines-01.metallib")];
+            assert!(
+                rescued.iter().any(|p| std::fs::metadata(p).is_ok_and(|md| md.is_file() && md.len() > 0)),
+                "no rescued shard in {folder:?}"
+            );
         }
         _ => panic!("unknown phase {phase}"),
     }
@@ -291,7 +317,7 @@ const BARE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-binding-bare
 /// with every binding filled, and checks every output.
 #[cfg(macbox_dxc_metal)]
 fn run_binding(m: &Metal, container: &[u8], name: &str) {
-    let pipeline = match m.compute_pipeline(container) {
+    let pipeline = match m.compute_pipeline(container, false) {
         Ok(p) => p,
         Err(e) if e.contains("MACBOX_MSC_LIB") => {
             println!("SKIPPED {name}: {e}");
@@ -368,7 +394,7 @@ const DRAW_MS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-draw-ms.d
 /// its root signature as the backend gives it, and checks every pixel took
 /// the pixel program's colour from its user data.
 #[cfg(macbox_dxc_metal)]
-fn draw_triangle(name: &str, mesh: bool) {
+fn draw_triangle(name: &str, mesh: bool, record: Option<[u32; 3]>) {
     use gdk_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
     let Some(m) = bridge(name) else { return };
     // The pipeline's root signature: 4 dwords of user data for the pixel
@@ -404,6 +430,8 @@ fn draw_triangle(name: &str, mesh: bool) {
     let colour = [0.25f32, 0.5, 0.75, 1.0];
     let arguments: Vec<u8> = colour.iter().flat_map(|c| c.to_le_bytes()).collect();
     let mut s = Stream::default();
+    let record_memory = Memory::new(1 << 16);
+    let mut record_wrap = None;
     let attachment = stream::Attachment { texture: target.handle, load: 1, ..Default::default() };
     s.pass(&[(attachment, [0.0; 4])], None, None, (64, 64), 1, 1);
     s.render_pipeline(pipeline.handle, 0);
@@ -412,10 +440,15 @@ fn draw_triangle(name: &str, mesh: bool) {
     s.scissors(&[[0, 0, 64, 64]]);
     s.args(stream::RenderStage::Fragment, (0, 0), &arguments);
     const TRIANGLE: u64 = 3;
-    if mesh {
-        s.draw_mesh([1, 1, 1], pipeline.threads);
-    } else {
-        s.draw(TRIANGLE, 0, 3, 1, 0);
+    match (mesh, record) {
+        (true, None) => s.draw_mesh([1, 1, 1], pipeline.threads),
+        (true, Some(groups)) => {
+            record_memory.words()[..3].copy_from_slice(&groups);
+            let w = m.wrap(record_memory.at, record_memory.len).expect("wrap");
+            s.indirect(stream::Indirect::Mesh { threads: pipeline.threads }, (w.handle, 0), 12, 1, None, 1 << 20);
+            record_wrap = Some(w);
+        }
+        (false, _) => s.draw(TRIANGLE, 0, 3, 1, 0),
     }
     s.end_pass();
     let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
@@ -426,7 +459,7 @@ fn draw_triangle(name: &str, mesh: bool) {
     let want = [64u8, 128, 191, 255];
     let wrong = pixels.chunks(4).filter(|p| p.iter().zip(want).any(|(&a, b)| a.abs_diff(b) > 1)).count();
     assert_eq!(wrong, 0, "{wrong} of 4096 pixels are not {want:?}; the first is {:?}", &pixels[..4]);
-    for h in [target.handle, pipeline.handle] {
+    for h in [target.handle, pipeline.handle].into_iter().chain(record_wrap.map(|w| w.handle)) {
         m.release(h);
     }
 }
@@ -434,13 +467,87 @@ fn draw_triangle(name: &str, mesh: bool) {
 #[cfg(macbox_dxc_metal)]
 #[test]
 fn a_vertex_and_pixel_pipeline_draws_with_its_own_root_signatures() {
-    draw_triangle("a_vertex_and_pixel_pipeline_draws_with_its_own_root_signatures", false);
+    draw_triangle("a_vertex_and_pixel_pipeline_draws_with_its_own_root_signatures", false, None);
 }
 
 #[cfg(macbox_dxc_metal)]
 #[test]
 fn a_mesh_and_pixel_pipeline_draws_with_its_own_root_signatures() {
-    draw_triangle("a_mesh_and_pixel_pipeline_draws_with_its_own_root_signatures", true);
+    draw_triangle("a_mesh_and_pixel_pipeline_draws_with_its_own_root_signatures", true, None);
+}
+
+/// An indirect mesh record of one group in x and none in y or z draws the
+/// triangle: a console's mesh dispatch is one-dimensional, so y and z are
+/// not counts and the record runs its x groups.
+#[cfg(macbox_dxc_metal)]
+#[test]
+fn a_mesh_record_with_no_y_or_z_groups_still_runs_its_x_groups() {
+    draw_triangle("a_mesh_record_with_no_y_or_z_groups_still_runs_its_x_groups", true, Some([1, 0, 0]));
+}
+
+/// Mesh records of 65,535 x groups and no y or z groups each cost their
+/// groups times 128 of the budget (2^27): sixteen fit, and the seventeenth
+/// takes what is left of it and runs none. Each group adds the triangle
+/// once to a 1x1 float target, so the pixel is the groups that ran:
+/// 16 x 65,535, where a record charged nothing would give 17 x 65,535.
+#[cfg(macbox_dxc_metal)]
+#[test]
+fn mesh_records_with_no_y_or_z_groups_are_charged_their_x_groups() {
+    use gdk_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
+    let name = "mesh_records_with_no_y_or_z_groups_are_charged_their_x_groups";
+    let Some(m) = bridge(name) else { return };
+    let layout = RootLayout {
+        params: vec![Param { kind: ParamKind::Constants { dwords: 4 }, register: 0, space: 0, visibility: Visibility::Pixel }],
+        samplers: Vec::new(),
+        flags: RootLayout::flags_for(false),
+    };
+    let first = with_root_signature(DRAW_MS, &layout.for_stage(Visibility::Mesh).serialize()).unwrap();
+    let pixel = with_root_signature(DRAW_PS, &layout.for_stage(Visibility::Pixel).serialize()).unwrap();
+    const RGBA32_FLOAT: u64 = 125;
+    let mut targets = RenderTargets { samples: 1, topology: 3, ..Default::default() };
+    targets.colors[0] = RGBA32_FLOAT;
+    // One, one, add: each group adds the colour.
+    targets.blend[0] = blend_word(true, [1, 1, 0], [1, 1, 0], 15);
+    let pipeline = match m.render_pipeline(crate::metal::Program::Mesh(&first), Some(&pixel), &targets, &[]) {
+        Ok(p) => p,
+        Err(e) if e.contains("MACBOX_MSC_LIB") => {
+            println!("SKIPPED {name}: {e}");
+            return;
+        }
+        Err(e) => panic!("pipeline: {e}"),
+    };
+    assert_eq!(pipeline.threads, [1, 1, 1]);
+    let target = m
+        .texture(TextureArgs { kind: 2, format: RGBA32_FLOAT, width: 1, height: 1, usage: 1 | 4, storage: 0, ..Default::default() })
+        .expect("target");
+    let memory = Memory::new(1 << 16);
+    let w = m.wrap(memory.at, memory.len).expect("wrap");
+    const RECORDS: u32 = 17;
+    for i in 0..RECORDS as usize {
+        memory.words()[i * 3..i * 3 + 3].copy_from_slice(&[65_535, 0, 0]);
+    }
+    let colour = [1.0f32; 4];
+    let arguments: Vec<u8> = colour.iter().flat_map(|c| c.to_le_bytes()).collect();
+    let mut s = Stream::default();
+    let attachment = stream::Attachment { texture: target.handle, load: 1, ..Default::default() };
+    s.pass(&[(attachment, [0.0; 4])], None, None, (1, 1), 1, 1);
+    s.render_pipeline(pipeline.handle, 0);
+    s.raster(0, 0, 0, [0.0; 3], 0);
+    s.viewports(&[[0.0, 0.0, 1.0, 1.0, 0.0, 1.0]]);
+    s.scissors(&[[0, 0, 1, 1]]);
+    s.args(stream::RenderStage::Fragment, (0, 0), &arguments);
+    s.indirect(stream::Indirect::Mesh { threads: pipeline.threads }, (w.handle, 0), 12, RECORDS, None, 1 << 20);
+    s.end_pass();
+    let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
+    assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+    assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+    let mut pixel_bytes = [0u8; 16];
+    m.texture_region(target.handle, false, (1, 1), pixel_bytes.as_mut_ptr(), 16);
+    let ran = f32::from_le_bytes(pixel_bytes[..4].try_into().unwrap());
+    assert_eq!(ran, (16 * 65_535) as f32, "the groups that ran");
+    for h in [target.handle, pipeline.handle, w.handle] {
+        m.release(h);
+    }
 }
 
 #[cfg(macbox_dxc_metal)]
@@ -702,7 +809,7 @@ fn title_memory_is_read_and_written_through_the_page_table() {
         flags: RootLayout::flags_for(true),
     };
     let container = with_root_signature(PAGES, &layout.serialize()).expect("container");
-    let pipeline = match m.compute_pipeline(&container) {
+    let pipeline = match m.compute_pipeline(&container, false) {
         Ok(p) => p,
         Err(e) if e.contains("MACBOX_MSC_LIB") => {
             println!("SKIPPED {name}: {e}");
@@ -785,7 +892,7 @@ fn indirect_dispatches_run_their_clamped_records_up_to_the_count() {
         flags: RootLayout::flags_for(false),
     };
     let container = with_root_signature(COUNT, &layout.serialize()).expect("container");
-    let pipeline = match m.compute_pipeline(&container) {
+    let pipeline = match m.compute_pipeline(&container, false) {
         Ok(p) => p,
         Err(e) if e.contains("MACBOX_MSC_LIB") => {
             println!("SKIPPED {name}: {e}");
@@ -823,6 +930,41 @@ fn indirect_dispatches_run_their_clamped_records_up_to_the_count() {
     assert_eq!(run(Some(1), NARROW), NARROW, "narrow mode clamps the same record");
     memory.words()[0] = WIDE + 1;
     assert_eq!(run(Some(1), WIDE), NARROW, "a record past the wide limit falls back to the narrow cap");
+
+    // Both direct and indirect dispatches can produce a later argument record,
+    // whether annotated with a buffer-write mask or unflagged (conservative).
+    const GENERATED: u64 = 0x300;
+    let counter = (w.gpu + 0x200).to_le_bytes();
+    let generated = (w.gpu + GENERATED).to_le_bytes();
+    for flags in [0u64, Stream::DISPATCH_HAS_WRITE_MASK_BIT | Stream::DISPATCH_WRITE_BUF_BIT] {
+        let indirect = |s: &mut Stream, offset, arguments: &[u8]| {
+            let what = stream::Indirect::Dispatch { pipeline: pipeline.handle, threads: pipeline.threads, heaps: (0, 0), arguments };
+            s.indirect_with_flags(what, (w.handle, offset), 16, 1, Some((w.handle, 0x100)), WIDE, flags);
+        };
+        for indirect_writer in [false, true] {
+            let words = memory.words();
+            words[..3].copy_from_slice(&[1, 1, 1]);
+            words[0x100 / 4] = 1;
+            words[0x200 / 4] = 0;
+            words[GENERATED as usize / 4..][..3].copy_from_slice(&[0, 1, 1]);
+            let mut s = Stream::default();
+            indirect(&mut s, 0, &counter);
+            if indirect_writer {
+                indirect(&mut s, 0, &generated);
+            } else {
+                s.dispatch_with_flags(pipeline.handle, pipeline.threads, (0, 0), &generated, [1, 1, 1], flags);
+            }
+            indirect(&mut s, GENERATED, &counter);
+            let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
+            assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+            assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+            assert_eq!(
+                memory.words()[0x200 / 4],
+                2,
+                "clamping must read the arguments written by the GPU (flags {flags:#x}, indirect writer {indirect_writer})"
+            );
+        }
+    }
     m.release(w.handle);
     m.release(pipeline.handle);
 }
@@ -1238,6 +1380,7 @@ fn temporal_upscale_runs_metalfx_and_packs_rgb9e5() {
             [1.0, 1.0],
             1.0,
             0.0,
+            [0.1, 1000.0, 60.0, 1.0 / 30.0],
             flags,
         );
     }
@@ -1255,6 +1398,84 @@ fn temporal_upscale_runs_metalfx_and_packs_rgb9e5() {
     let want = [1.0f32, 0.5, 0.25];
     for c in 0..3 {
         assert!((center[c] - want[c]).abs() < 0.08, "center={center:?} want={want:?}");
+    }
+    for h in [color.handle, depth.handle, motion.handle, dst.handle] {
+        m.release(h);
+    }
+}
+
+#[test]
+fn temporal_upscale_unit_exposure_survives_inf_texel() {
+    let Some(m) = bridge("temporal_upscale_unit_exposure_survives_inf_texel") else { return };
+    let (in_w, in_h) = (64u32, 64u32);
+    let (out_w, out_h) = (128u32, 128u32);
+    let color = m.texture(TextureArgs {
+        kind: texture::kind::TWO, format: format::mtl::RGBA16_FLOAT, width: u64::from(in_w), height: u64::from(in_h), usage: 1, storage: 0,
+        ..Default::default()
+    }).expect("RGBA16F color");
+    let depth = m.texture(TextureArgs {
+        kind: texture::kind::TWO, format: format::mtl::R32_FLOAT, width: u64::from(in_w), height: u64::from(in_h), usage: 1, storage: 0,
+        ..Default::default()
+    }).expect("R32F depth");
+    let motion = m.texture(TextureArgs {
+        kind: texture::kind::TWO, format: format::mtl::RG16_FLOAT, width: u64::from(in_w), height: u64::from(in_h), usage: 1, storage: 0,
+        ..Default::default()
+    }).expect("RG16F motion");
+    let dst = m.texture(TextureArgs {
+        kind: texture::kind::TWO, format: format::mtl::R32_UINT, width: u64::from(out_w), height: u64::from(out_h), usage: 1 | 2 | 16, storage: 0,
+        ..Default::default()
+    }).expect("R32_UINT rgb9e5 dst");
+
+    // Constant HDR gray (0.5) with one +Inf texel at (5, 5): with autoExposureEnabled=YES
+    // MetalFX writes all zeros, whereas unit R16Float exposure (1.0) preserves the frame.
+    let mut color_px = vec![0u16; (in_w * in_h * 4) as usize];
+    for px in color_px.chunks_exact_mut(4) {
+        px.copy_from_slice(&[0x3800, 0x3800, 0x3800, 0x3c00]);
+    }
+    let inf_i = ((5 * in_w + 5) * 4) as usize;
+    color_px[inf_i..inf_i + 3].copy_from_slice(&[0x7c00, 0x7c00, 0x7c00]);
+    let mut depth_px = vec![0.5f32; (in_w * in_h) as usize];
+    let mut motion_px = vec![0u16; (in_w * in_h * 2) as usize];
+    m.texture_region(color.handle, true, (in_w, in_h), color_px.as_mut_ptr().cast(), (in_w * 8) as usize);
+    m.texture_region(depth.handle, true, (in_w, in_h), depth_px.as_mut_ptr().cast(), (in_w * 4) as usize);
+    m.texture_region(motion.handle, true, (in_w, in_h), motion_px.as_mut_ptr().cast(), (in_w * 4) as usize);
+
+    let errors_before = m.errors();
+    let mut commands = Stream::default();
+    let flags = 0x01u64 | 0x08 | 0x20 | (1u64 << 16);
+    commands.temporal_upscale(
+        color.handle,
+        depth.handle,
+        motion.handle,
+        0,
+        0,
+        dst.handle,
+        [in_w, in_h],
+        [out_w, out_h],
+        [in_w, in_h],
+        [0.0, 0.0],
+        [1.0, 1.0],
+        1.0,
+        0.0,
+        [0.1, 1000.0, 60.0, 1.0 / 30.0],
+        flags,
+    );
+    let serial = m.submit(&mut commands).expect("submit +Inf temporal upscale");
+    assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "+Inf temporal upscale timed out");
+    assert_eq!(m.errors(), errors_before, "MetalFX temporal upscale (+Inf) produced GPU errors");
+
+    let mut packed = vec![0u32; (out_w * out_h) as usize];
+    m.texture_region(dst.handle, false, (out_w, out_h), packed.as_mut_ptr().cast(), (out_w * 4) as usize);
+    let unpack = |w: u32| -> [f32; 3] {
+        let scale = f32::exp2(((w >> 27) as i32 - 24) as f32);
+        [(w & 0x1ff) as f32 * scale, ((w >> 9) & 0x1ff) as f32 * scale, ((w >> 18) & 0x1ff) as f32 * scale]
+    };
+    let center = unpack(packed[(64 * out_w + 64) as usize]);
+    for c in 0..3 {
+        assert!(
+            (center[c] - 0.5).abs() < 0.1,
+            "+Inf texel blacked out MetalFX temporal output: center={center:?}"
+        );
     }
     for h in [color.handle, depth.handle, motion.handle, dst.handle] {
         m.release(h);
@@ -1318,6 +1539,7 @@ fn temporal_upscale_after_render_pass_with_depth32_stencil8() {
             [1.0, 1.0],
             1.0,
             0.0,
+            [0.1, 1000.0, 60.0, 1.0 / 30.0],
             flags,
         );
     }
@@ -1463,7 +1685,7 @@ fn f16_host_packed_fma_matches_software_within_ulp_bound() {
         let sh = emit::emit_with(&container_in, &fp16_native, &f_ir, &f_st, &f_io, &f_res, opts).expect("emit fp16");
         let built = crate::pipeline::layout::layout(&[(&sh, Visibility::All)], true, true);
         let cont = with_root_signature(&sh.dxil, &built.root.serialize()).expect("sig");
-        let pipe = match m.compute_pipeline(&cont) {
+        let pipe = match m.compute_pipeline(&cont, false) {
             Ok(p) => p,
             Err(e) if e.contains("MACBOX_MSC_LIB") => {
                 println!("SKIPPED {name}: {e}");
@@ -1939,6 +2161,7 @@ fn metalfx_temporal_to_interpolator_chain_works() {
             [1.0, 1.0],
             1.0,
             0.0,
+            [0.1, 1000.0, 60.0, 1.0 / 60.0],
             tflags,
         );
         // Stage 2: MTLFXFrameInterpolator interpolates prev_h -> curr_h at 640x360 using 320x180 depth+MV
@@ -1998,6 +2221,487 @@ fn metalfx_temporal_to_interpolator_chain_works() {
     for h in [
         color_in.handle, depth_t.handle, motion_t.handle, up_prev.handle, up_curr.handle, fg_out.handle,
         stg_c.handle, stg_d.handle, stg_m.handle, rb_o.handle,
+    ] {
+        m.release(h);
+    }
+}
+
+#[test]
+fn metalfx_frame_interpolator_sanitizes_sentinel_motion_vectors() {
+    use super::stream::MetalfxInterpolate;
+    let Some(m) = bridge("metalfx_frame_interpolator_sanitizes_sentinel_motion_vectors") else { return };
+    const IW: u32 = 320;
+    const IH: u32 = 180;
+    const OW: u32 = 480;
+    const OH: u32 = 270;
+
+    let make_tex = |w: u32, h: u32, format: u64, usage: u64| {
+        m.texture(TextureArgs {
+            kind: texture::kind::TWO,
+            format,
+            width: u64::from(w),
+            height: u64::from(h),
+            layers: 1,
+            levels: 1,
+            samples: 1,
+            usage,
+            storage: 2,
+            ..Default::default()
+        })
+        .expect("FG sentinel test texture")
+    };
+
+    let prev_t = make_tex(OW, OH, format::mtl::BGRA8_UNORM, 1 | 4);
+    let curr_t = make_tex(OW, OH, format::mtl::BGRA8_UNORM, 1 | 4);
+    let out_t = make_tex(OW, OH, format::mtl::BGRA8_UNORM, 1 | 2 | 4);
+    let depth_t = make_tex(IW, IH, format::mtl::DEPTH32_FLOAT_STENCIL8, 1 | 4);
+    let motion_t = make_tex(IW, IH, format::mtl::RG16_FLOAT, 1);
+
+    let c_row = u64::from(OW) * 4;
+    let c_img = c_row * u64::from(OH);
+    let m_row = u64::from(IW) * 4;
+    let m_img = m_row * u64::from(IH);
+
+    let stg_c = m.new_buffer(c_img as usize).expect("stg_c");
+    let stg_m = m.new_buffer(m_img as usize).expect("stg_m");
+    let rb_o = m.new_buffer(c_img as usize).expect("rb_o");
+
+    // Dark (5) top-left corner + bright (200) scene with -10000.0 sentinel motion vectors:
+    // without sanitization MTLFXFrameInterpolator clamps to (0, 0) and turns center dark (5).
+    // SAFETY: newly allocated shared buffers of `c_img` and `m_img` bytes.
+    let c_s = unsafe { std::slice::from_raw_parts_mut(stg_c.cpu as *mut u8, c_img as usize) };
+    for y in 0..OH {
+        for x in 0..OW {
+            let i = ((y * OW + x) * 4) as usize;
+            let v = if x < 30 && y < 30 { 5u8 } else { 200u8 };
+            c_s[i..i + 4].copy_from_slice(&[v, v, v, 255]);
+        }
+    }
+    let sentinel = fg_f32_to_f16(-10000.0);
+    // SAFETY: `stg_m` holds `m_img / 2` half-float values.
+    let m_s = unsafe { std::slice::from_raw_parts_mut(stg_m.cpu as *mut u16, (m_img / 2) as usize) };
+    m_s.fill(sentinel);
+
+    let errors_before = m.errors();
+    for frame in 0..3u32 {
+        let mut s = Stream::default();
+        if frame == 0 {
+            let clear = stream::Attachment { texture: depth_t.handle, load: 1, store: 0, ..Default::default() };
+            s.pass(&[], Some((clear, 0.0)), Some((clear, 0)), (IW, IH), 1, 1);
+            s.end_pass();
+            s.upload(stg_c.handle, 0, c_row, c_img, prev_t.handle, 0, 0, [0; 3], [OW, OH, 1]);
+            s.upload(stg_c.handle, 0, c_row, c_img, curr_t.handle, 0, 0, [0; 3], [OW, OH, 1]);
+            s.upload(stg_m.handle, 0, m_row, m_img, motion_t.handle, 0, 0, [0; 3], [IW, IH, 1]);
+            s.barrier();
+        }
+        s.metalfx_interpolate(&MetalfxInterpolate {
+            color: curr_t.handle,
+            prev_color: prev_t.handle,
+            depth: depth_t.handle,
+            motion: motion_t.handle,
+            ui: 0,
+            output: out_t.handle,
+            motion_scale: [1.0, 1.0],
+            jitter: [0.0, 0.0],
+            delta_time: 1.0 / 30.0,
+            near_plane: 0.1,
+            far_plane: 1000.0,
+            fov_deg: 60.0,
+            aspect_ratio: OW as f32 / OH as f32,
+            reset_history: frame == 0,
+            depth_reversed: true,
+            ui_composited: false,
+        });
+        if frame == 2 {
+            s.download(out_t.handle, 0, 0, [0; 3], [OW, OH, 1], rb_o.handle, 0, c_row, c_img);
+        }
+        let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("sentinel fg frame {frame} failed at {bad}"));
+        assert!(m.wait(serial, Duration::from_secs(10)) >= serial, "sentinel fg frame {frame} timed out");
+    }
+    assert_eq!(m.errors(), errors_before, "Metal error during sentinel-MV FG test");
+
+    // SAFETY: frame 2 download completed.
+    let out = unsafe { std::slice::from_raw_parts(rb_o.cpu as *const u8, c_img as usize) };
+    let center = out[((OH / 2) * OW + (OW / 2)) as usize * 4];
+    let corner = out[(10 * OW + 10) as usize * 4];
+    assert!(
+        center > 170,
+        "sentinel -10000 MVs clamped interpolated center to dark corner: center={center} corner={corner}"
+    );
+    assert!(corner < 25, "expected dark top-left reference corner, got {corner}");
+
+    for h in [
+        prev_t.handle, curr_t.handle, out_t.handle, depth_t.handle, motion_t.handle,
+        stg_c.handle, stg_m.handle, rb_o.handle,
+    ] {
+        m.release(h);
+    }
+}
+
+#[test]
+fn metalfx_frame_interpolator_inpaints_moving_light_sentinel_mvs() {
+    use super::stream::MetalfxInterpolate;
+    let Some(m) = bridge("metalfx_frame_interpolator_inpaints_moving_light_sentinel_mvs") else { return };
+    const IW: u32 = 320;
+    const IH: u32 = 180;
+    const OW: u32 = 480;
+    const OH: u32 = 270;
+
+    let make_tex = |w: u32, h: u32, format: u64, usage: u64| {
+        m.texture(TextureArgs {
+            kind: texture::kind::TWO,
+            format,
+            width: u64::from(w),
+            height: u64::from(h),
+            layers: 1,
+            levels: 1,
+            samples: 1,
+            usage,
+            storage: 2,
+            ..Default::default()
+        })
+        .expect("FG moving-light test texture")
+    };
+
+    let prev_t = make_tex(OW, OH, format::mtl::RGBA8_UNORM, 1 | 4);
+    let curr_t = make_tex(OW, OH, format::mtl::RGBA8_UNORM, 1 | 4);
+    let out_t = make_tex(OW, OH, format::mtl::RGBA8_UNORM, 1 | 2 | 4);
+    let depth_t = make_tex(IW, IH, format::mtl::R32_FLOAT, 1);
+    let motion_t = make_tex(IW, IH, format::mtl::RG16_FLOAT, 1);
+
+    let c_row = u64::from(OW) * 4;
+    let c_img = c_row * u64::from(OH);
+    let d_row = u64::from(IW) * 4;
+    let d_img = d_row * u64::from(IH);
+    let m_row = u64::from(IW) * 4;
+    let m_img = m_row * u64::from(IH);
+
+    let stg_p = m.new_buffer(c_img as usize).expect("stg_p");
+    let stg_c = m.new_buffer(c_img as usize).expect("stg_c");
+    let stg_d = m.new_buffer(d_img as usize).expect("stg_d");
+    let stg_m = m.new_buffer(m_img as usize).expect("stg_m");
+    let rb_o = m.new_buffer(c_img as usize).expect("rb_o");
+
+    let errors_before = m.errors();
+    let spd7 = 24.0f32;
+    let spdo = spd7 * 1.5;
+    let sentinel = fg_f32_to_f16(-10000.0);
+    let mv_car = fg_f32_to_f16(-spd7);
+    let zero_h = fg_f32_to_f16(0.0);
+
+    // Moving dark vehicle with two bright taillights whose pixels hold -10000 sentinel MVs:
+    // zeroing those MVs causes MTLFXFrameInterpolator to drop/blink the lights, whereas
+    // closest-depth neighbor inpainting preserves full light energy at the midpoint.
+    for frame in 0..4u16 {
+        let px_c = 100.0 + f32::from(frame.saturating_sub(1)) * spdo;
+        let cx_c = 100.0 + f32::from(frame) * spdo;
+        let cy_c = 135.0f32;
+        // SAFETY: previous submit completed via `m.wait`.
+        let p_s = unsafe { std::slice::from_raw_parts_mut(stg_p.cpu as *mut u8, c_img as usize) };
+        let c_s = unsafe { std::slice::from_raw_parts_mut(stg_c.cpu as *mut u8, c_img as usize) };
+        let d_s = unsafe { std::slice::from_raw_parts_mut(stg_d.cpu as *mut f32, (d_img / 4) as usize) };
+        let m_s = unsafe { std::slice::from_raw_parts_mut(stg_m.cpu as *mut u16, (m_img / 2) as usize) };
+        for y in 0..OH {
+            for x in 0..OW {
+                let i = ((y * OW + x) * 4) as usize;
+                let car_p = (x as f32 - px_c).abs() < 20.0 && (y as f32 - cy_c).abs() < 12.0;
+                let lt_p = (x as f32 - (px_c - 14.0)).hypot(y as f32 - cy_c) <= 4.5
+                    || (x as f32 - (px_c + 14.0)).hypot(y as f32 - cy_c) <= 4.5;
+                let vp = if lt_p { 255u8 } else if car_p { 20 } else { 12 };
+                p_s[i..i + 4].copy_from_slice(&[vp, vp / 4, vp / 5, 255]);
+
+                let car_c = (x as f32 - cx_c).abs() < 20.0 && (y as f32 - cy_c).abs() < 12.0;
+                let lt_c = (x as f32 - (cx_c - 14.0)).hypot(y as f32 - cy_c) <= 4.5
+                    || (x as f32 - (cx_c + 14.0)).hypot(y as f32 - cy_c) <= 4.5;
+                let vc = if lt_c { 255u8 } else if car_c { 20 } else { 12 };
+                c_s[i..i + 4].copy_from_slice(&[vc, vc / 4, vc / 5, 255]);
+            }
+        }
+        let cx7 = cx_c / 1.5;
+        let cy7 = cy_c / 1.5;
+        for y in 0..IH {
+            for x in 0..IW {
+                let i = (y * IW + x) as usize;
+                let car = (x as f32 - cx7).abs() < 13.0 && (y as f32 - cy7).abs() < 8.0;
+                let lt = (x as f32 - (cx7 - 9.3)).hypot(y as f32 - cy7) <= 3.0
+                    || (x as f32 - (cx7 + 9.3)).hypot(y as f32 - cy7) <= 3.0;
+                d_s[i] = if car || lt { 0.02 } else { 0.004 };
+                m_s[i * 2] = if lt {
+                    sentinel
+                } else if car && frame > 0 {
+                    mv_car
+                } else {
+                    zero_h
+                };
+                m_s[i * 2 + 1] = zero_h;
+            }
+        }
+        let mut s = Stream::default();
+        s.upload(stg_p.handle, 0, c_row, c_img, prev_t.handle, 0, 0, [0; 3], [OW, OH, 1]);
+        s.upload(stg_c.handle, 0, c_row, c_img, curr_t.handle, 0, 0, [0; 3], [OW, OH, 1]);
+        s.upload(stg_d.handle, 0, d_row, d_img, depth_t.handle, 0, 0, [0; 3], [IW, IH, 1]);
+        s.upload(stg_m.handle, 0, m_row, m_img, motion_t.handle, 0, 0, [0; 3], [IW, IH, 1]);
+        s.barrier();
+        s.metalfx_interpolate(&MetalfxInterpolate {
+            color: curr_t.handle,
+            prev_color: prev_t.handle,
+            depth: depth_t.handle,
+            motion: motion_t.handle,
+            ui: 0,
+            output: out_t.handle,
+            motion_scale: [1.0, 1.0],
+            jitter: [0.0, 0.0],
+            delta_time: 1.0 / 15.0,
+            near_plane: 0.05,
+            far_plane: 10000.0,
+            fov_deg: 50.0,
+            aspect_ratio: OW as f32 / OH as f32,
+            reset_history: frame == 0,
+            depth_reversed: true,
+            ui_composited: false,
+        });
+        if frame == 3 {
+            s.download(out_t.handle, 0, 0, [0; 3], [OW, OH, 1], rb_o.handle, 0, c_row, c_img);
+        }
+        let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("moving-light fg frame {frame} failed at {bad}"));
+        assert!(m.wait(serial, Duration::from_secs(10)) >= serial, "moving-light fg frame {frame} timed out");
+    }
+    assert_eq!(m.errors(), errors_before, "Metal error during moving-light sentinel FG test");
+
+    // SAFETY: frame 3 download completed.
+    let out = unsafe { std::slice::from_raw_parts(rb_o.cpu as *const u8, c_img as usize) };
+    let curr = unsafe { std::slice::from_raw_parts(stg_c.cpu as *const u8, c_img as usize) };
+    let (mut bright_out, mut bright_curr) = (0u32, 0u32);
+    for y in 110..160 {
+        for x in 100..300 {
+            let i = ((y * OW + x) * 4) as usize;
+            if out[i] > 150 { bright_out += 1; }
+            if curr[i] > 150 { bright_curr += 1; }
+        }
+    }
+    assert!(
+        bright_curr >= 100 && bright_out * 100 >= bright_curr * 85,
+        "moving lights with sentinel MVs lost brightness in interpolated frame: out={bright_out} curr={bright_curr}"
+    );
+
+    for h in [
+        prev_t.handle, curr_t.handle, out_t.handle, depth_t.handle, motion_t.handle,
+        stg_p.handle, stg_c.handle, stg_d.handle, stg_m.handle, rb_o.handle,
+    ] {
+        m.release(h);
+    }
+}
+
+#[test]
+fn metalfx_frame_interpolator_guards_border_exit_occlusion_and_preserves_pan() {
+    use super::stream::MetalfxInterpolate;
+    let Some(m) = bridge("metalfx_frame_interpolator_guards_border_exit_occlusion_and_preserves_pan") else { return };
+
+    const IW: u32 = 320;
+    const IH: u32 = 180;
+    const OW: u32 = 480;
+    const OH: u32 = 270;
+    let make_tex = |w: u32, h: u32, format: u64, usage: u64| {
+        m.texture(TextureArgs {
+            kind: texture::kind::TWO,
+            format,
+            width: u64::from(w),
+            height: u64::from(h),
+            layers: 1,
+            levels: 1,
+            samples: 1,
+            usage,
+            storage: 2,
+            ..Default::default()
+        })
+        .expect("FG border-exit test texture")
+    };
+
+    let prev_t = make_tex(OW, OH, format::mtl::RGBA8_UNORM, 1 | 4);
+    let curr_t = make_tex(OW, OH, format::mtl::RGBA8_UNORM, 1 | 4);
+    let out_t = make_tex(OW, OH, format::mtl::RGBA8_UNORM, 1 | 2 | 4);
+    let depth_t = make_tex(IW, IH, format::mtl::R32_FLOAT, 1);
+    let motion_t = make_tex(IW, IH, format::mtl::RG16_FLOAT, 1);
+
+    let c_row = u64::from(OW) * 4;
+    let c_img = c_row * u64::from(OH);
+    let d_row = u64::from(IW) * 4;
+    let d_img = d_row * u64::from(IH);
+    let m_row = u64::from(IW) * 4;
+    let m_img = m_row * u64::from(IH);
+
+    let stg_p = m.new_buffer(c_img as usize).expect("stg_p");
+    let stg_c = m.new_buffer(c_img as usize).expect("stg_c");
+    let stg_d = m.new_buffer(d_img as usize).expect("stg_d");
+    let stg_m = m.new_buffer(m_img as usize).expect("stg_m");
+    let rb_o = m.new_buffer(c_img as usize).expect("rb_o");
+
+    let errors_before = m.errors();
+    let zero_h = fg_f32_to_f16(0.0);
+
+    // Part A: stationary foreground bar above a fast perspective-expanding background
+    // with bottom vignette. Without border-exit MV attenuation, MTLFXFrameInterpolator
+    // falls back to prev(p + 0.5*mv) once p - 0.5*mv exits the bottom edge, duplicating
+    // the foreground bar and creating a hard horizontal brightness seam across the frame.
+    for frame in 0..4u16 {
+        // SAFETY: previous submit completed via `m.wait`.
+        let p_s = unsafe { std::slice::from_raw_parts_mut(stg_p.cpu as *mut u8, c_img as usize) };
+        let c_s = unsafe { std::slice::from_raw_parts_mut(stg_c.cpu as *mut u8, c_img as usize) };
+        let d_s = unsafe { std::slice::from_raw_parts_mut(stg_d.cpu as *mut f32, (d_img / 4) as usize) };
+        let m_s = unsafe { std::slice::from_raw_parts_mut(stg_m.cpu as *mut u16, (m_img / 2) as usize) };
+        for y in 0..OH {
+            let vig = if y > 215 {
+                (1.0f32 - (y - 215) as f32 / 55.0 * 0.75).max(0.25)
+            } else {
+                1.0
+            };
+            let bg = (80.0 * vig) as u8;
+            for x in 0..OW {
+                let i = ((y * OW + x) * 4) as usize;
+                let px = if (212..225).contains(&y) && (150..330).contains(&x) {
+                    [250u8, 20, 20, 255]
+                } else {
+                    [bg, bg, bg, 255]
+                };
+                p_s[i..i + 4].copy_from_slice(&px);
+                c_s[i..i + 4].copy_from_slice(&px);
+            }
+        }
+        for y in 0..IH {
+            for x in 0..IW {
+                let i = (y * IW + x) as usize;
+                if (141..150).contains(&y) && (100..220).contains(&x) {
+                    d_s[i] = 0.025;
+                    m_s[i * 2] = zero_h;
+                    m_s[i * 2 + 1] = zero_h;
+                } else {
+                    let dy_h = (y as f32 - 70.0).max(1.0);
+                    let dx_h = x as f32 - 160.0;
+                    let z_m = 4.2 * (110.0 / dy_h);
+                    d_s[i] = 0.1 / z_m;
+                    let frac = if y > 70 { 0.42 * (dy_h / 110.0) } else { 0.0 };
+                    m_s[i * 2] = fg_f32_to_f16(-dx_h * frac);
+                    m_s[i * 2 + 1] = fg_f32_to_f16(-dy_h * frac);
+                }
+            }
+        }
+        let mut s = Stream::default();
+        s.upload(stg_p.handle, 0, c_row, c_img, prev_t.handle, 0, 0, [0; 3], [OW, OH, 1]);
+        s.upload(stg_c.handle, 0, c_row, c_img, curr_t.handle, 0, 0, [0; 3], [OW, OH, 1]);
+        s.upload(stg_d.handle, 0, d_row, d_img, depth_t.handle, 0, 0, [0; 3], [IW, IH, 1]);
+        s.upload(stg_m.handle, 0, m_row, m_img, motion_t.handle, 0, 0, [0; 3], [IW, IH, 1]);
+        s.barrier();
+        s.metalfx_interpolate(&MetalfxInterpolate {
+            color: curr_t.handle,
+            prev_color: prev_t.handle,
+            depth: depth_t.handle,
+            motion: motion_t.handle,
+            ui: 0,
+            output: out_t.handle,
+            motion_scale: [1.0, 1.0],
+            jitter: [0.0, 0.0],
+            delta_time: 1.0 / 30.0,
+            near_plane: 0.1,
+            far_plane: 10000.0,
+            fov_deg: 60.0,
+            aspect_ratio: OW as f32 / OH as f32,
+            reset_history: frame == 0,
+            depth_reversed: true,
+            ui_composited: false,
+        });
+        if frame == 3 {
+            s.download(out_t.handle, 0, 0, [0; 3], [OW, OH, 1], rb_o.handle, 0, c_row, c_img);
+        }
+        let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("border-exit fg frame {frame} failed at {bad}"));
+        assert!(m.wait(serial, Duration::from_secs(10)) >= serial, "border-exit fg frame {frame} timed out");
+    }
+
+    // SAFETY: frame 3 download completed.
+    let out = unsafe { std::slice::from_raw_parts(rb_o.cpu as *const u8, c_img as usize) };
+    let mut ghost_red = 0u32;
+    for y in 230..OH {
+        let i = ((y * OW + 240) * 4) as usize;
+        if out[i] > 100 && out[i] > out[i + 1].saturating_add(40) {
+            ghost_red += 1;
+        }
+    }
+    let mut max_seam = 0i32;
+    for y in 226..(OH - 1) {
+        let a = i32::from(out[((y * OW + 60) * 4) as usize]);
+        let b = i32::from(out[(((y - 1) * OW + 60) * 4) as usize]);
+        max_seam = max_seam.max((a - b).abs());
+    }
+    assert_eq!(ghost_red, 0, "border-exit foreground object duplicated into bottom strip");
+    assert!(max_seam <= 4, "border-exit horizontal seam remained on vignetted background: jump={max_seam}");
+
+    // Part B: uniform horizontal camera pan must stay unattenuated at the exiting border.
+    let pan_mv = fg_f32_to_f16(12.0);
+    for frame in 0..4u16 {
+        // SAFETY: previous submit completed via `m.wait`.
+        let p_s = unsafe { std::slice::from_raw_parts_mut(stg_p.cpu as *mut u8, c_img as usize) };
+        let c_s = unsafe { std::slice::from_raw_parts_mut(stg_c.cpu as *mut u8, c_img as usize) };
+        let d_s = unsafe { std::slice::from_raw_parts_mut(stg_d.cpu as *mut f32, (d_img / 4) as usize) };
+        let m_s = unsafe { std::slice::from_raw_parts_mut(stg_m.cpu as *mut u16, (m_img / 2) as usize) };
+        for y in 0..OH {
+            for x in 0..OW {
+                let i = ((y * OW + x) * 4) as usize;
+                let pv = (128.0 + 80.0 * ((x as f32 + f32::from(frame) * 18.0) * 0.08).sin()) as u8;
+                let cv = (128.0 + 80.0 * ((x as f32 + f32::from(frame + 1) * 18.0) * 0.08).sin()) as u8;
+                p_s[i..i + 4].copy_from_slice(&[pv, pv, pv, 255]);
+                c_s[i..i + 4].copy_from_slice(&[cv, cv, cv, 255]);
+            }
+        }
+        d_s.fill(0.02);
+        for i in 0..(IW * IH) as usize {
+            m_s[i * 2] = pan_mv;
+            m_s[i * 2 + 1] = zero_h;
+        }
+        let mut s = Stream::default();
+        s.upload(stg_p.handle, 0, c_row, c_img, prev_t.handle, 0, 0, [0; 3], [OW, OH, 1]);
+        s.upload(stg_c.handle, 0, c_row, c_img, curr_t.handle, 0, 0, [0; 3], [OW, OH, 1]);
+        s.upload(stg_d.handle, 0, d_row, d_img, depth_t.handle, 0, 0, [0; 3], [IW, IH, 1]);
+        s.upload(stg_m.handle, 0, m_row, m_img, motion_t.handle, 0, 0, [0; 3], [IW, IH, 1]);
+        s.barrier();
+        s.metalfx_interpolate(&MetalfxInterpolate {
+            color: curr_t.handle,
+            prev_color: prev_t.handle,
+            depth: depth_t.handle,
+            motion: motion_t.handle,
+            ui: 0,
+            output: out_t.handle,
+            motion_scale: [1.0, 1.0],
+            jitter: [0.0, 0.0],
+            delta_time: 1.0 / 30.0,
+            near_plane: 0.1,
+            far_plane: 10000.0,
+            fov_deg: 60.0,
+            aspect_ratio: OW as f32 / OH as f32,
+            reset_history: frame == 0,
+            depth_reversed: true,
+            ui_composited: false,
+        });
+        if frame == 3 {
+            s.download(out_t.handle, 0, 0, [0; 3], [OW, OH, 1], rb_o.handle, 0, c_row, c_img);
+        }
+        let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("uniform-pan fg frame {frame} failed at {bad}"));
+        assert!(m.wait(serial, Duration::from_secs(10)) >= serial, "uniform-pan fg frame {frame} timed out");
+    }
+    assert_eq!(m.errors(), errors_before, "Metal error during border-exit FG test");
+
+    // SAFETY: frame 3 download completed.
+    let out_pan = unsafe { std::slice::from_raw_parts(rb_o.cpu as *const u8, c_img as usize) };
+    let mut pan_err = 0.0f32;
+    for x in 0..16u32 {
+        let gt = 128.0 + 80.0 * ((x as f32 + 3.5 * 18.0) * 0.08).sin();
+        let got = f32::from(out_pan[((135 * OW + x) * 4) as usize]);
+        pan_err += (got - gt).abs();
+    }
+    let pan_l1 = pan_err / 16.0;
+    assert!(pan_l1 < 10.0, "uniform camera pan degraded at exiting border: L1={pan_l1:.2}");
+
+    for h in [
+        prev_t.handle, curr_t.handle, out_t.handle, depth_t.handle, motion_t.handle,
+        stg_p.handle, stg_c.handle, stg_d.handle, stg_m.handle, rb_o.handle,
     ] {
         m.release(h);
     }
@@ -2146,4 +2850,67 @@ fn mlock_pins_and_unpins_memory_across_metal_wrap_handoff() {
     );
     assert_eq!(memory.words()[0], 0x1234_5678, "memory contents preserved across mlock/wrap/munlock");
     m.release(wrapped.handle);
+}
+
+/// D3D11.3 functional spec 5.2.3.1: a render target of a UINT or SINT format
+/// cleared with floating point values takes "the closest value" (round to
+/// nearest even, as 3.2.2 says for integer targets, clamped to the format's
+/// range); NaN clears to 0, as 5.2.3.3 states for `ClearView`. This covers the
+/// full-target clear, which the bridge makes with the pass's load action.
+#[test]
+fn integer_render_targets_clear_to_the_closest_value() {
+    let Some(m) = bridge("integer_render_targets_clear_to_the_closest_value") else { return };
+    let cases: [(u64, [f32; 4], [u32; 4]); 6] = [
+        (format::mtl::RGBA32_UINT, [f32::INFINITY, f32::NAN, -1.0, 2.5], [u32::MAX, 0, 0, 2]),
+        (
+            format::mtl::RGBA32_SINT,
+            [f32::NEG_INFINITY, f32::INFINITY, -2.5, f32::NAN],
+            [i32::MIN as u32, i32::MAX as u32, -2i32 as u32, 0],
+        ),
+        (format::mtl::RGBA8_UINT, [300.0, 1.5, 0.5, 254.5], [255, 2, 0, 254]),
+        (format::mtl::RGBA8_SINT, [-1.0, 200.0, -200.0, 1.5], [-1i32 as u32, 127, -128i32 as u32, 2]),
+        (format::mtl::RGBA16_SINT, [-40000.0, 40000.0, -1.5, f32::NAN], [-32768i32 as u32, 32767, -2i32 as u32, 0]),
+        (format::mtl::RGB10A2_UINT, [2000.0, 0.5, 2.5, 7.0], [1023, 0, 2, 3]),
+    ];
+    let mut wrong = Vec::new();
+    for (fmt, colour, want) in cases {
+        let target = m
+            .texture(TextureArgs { kind: 2, format: fmt, width: 1, height: 1, usage: 1 | 4, storage: 0, ..Default::default() })
+            .expect("integer target");
+        let mut s = Stream::default();
+        let attachment = stream::Attachment { texture: target.handle, load: 1, ..Default::default() };
+        s.pass(&[(attachment, colour)], None, None, (1, 1), 1, 1);
+        s.end_pass();
+        let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
+        assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+        assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+        // Each channel as a 32-bit word, signed channels sign-extended.
+        let got: [u32; 4] = match fmt {
+            format::mtl::RGBA8_UINT | format::mtl::RGBA8_SINT => {
+                let mut b = [0u8; 4];
+                m.texture_region(target.handle, false, (1, 1), b.as_mut_ptr(), 4);
+                if fmt == format::mtl::RGBA8_SINT { b.map(|x| i32::from(x as i8) as u32) } else { b.map(u32::from) }
+            }
+            format::mtl::RGBA16_SINT => {
+                let mut h = [0i16; 4];
+                m.texture_region(target.handle, false, (1, 1), h.as_mut_ptr().cast(), 8);
+                h.map(|x| i32::from(x) as u32)
+            }
+            format::mtl::RGB10A2_UINT => {
+                let mut w = [0u32; 1];
+                m.texture_region(target.handle, false, (1, 1), w.as_mut_ptr().cast(), 4);
+                [w[0] & 0x3ff, w[0] >> 10 & 0x3ff, w[0] >> 20 & 0x3ff, w[0] >> 30]
+            }
+            _ => {
+                let mut w = [0u32; 4];
+                m.texture_region(target.handle, false, (1, 1), w.as_mut_ptr().cast(), 16);
+                w
+            }
+        };
+        m.release(target.handle);
+        if got != want {
+            wrong.push(format!("format {fmt} cleared with {colour:?}: got {got:x?}, want {want:x?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("; "));
 }

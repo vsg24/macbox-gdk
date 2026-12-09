@@ -55,8 +55,20 @@ struct Jitter { header: Header, index: i32, phases: i32, x: *mut f32, y: *mut f3
 const NAME: &CStr = c"MacBox MetalFX";
 const PROVIDER: u64 = u64::from_le_bytes(*b"MBoxScal");
 
+/// `MACBOX_FIDELITYFX_NATIVE=1`: every quality mode renders at the output
+/// resolution (ratio 1.0), so the upscaler only antialiases.
+fn native() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("MACBOX_FIDELITYFX_NATIVE").is_ok_and(|v| v.trim() == "1"))
+}
+
 fn ratio(quality: u32) -> Option<f32> {
-    [1.0, 1.5, 1.7, 2.0, 3.0].get(quality as usize).copied()
+    ratio_for(quality, native())
+}
+
+fn ratio_for(quality: u32, native: bool) -> Option<f32> {
+    let r = [1.0, 1.5, 1.7, 2.0, 3.0].get(quality as usize).copied()?;
+    Some(if native { 1.0 } else { r })
 }
 
 fn halton(mut index: i32, base: i32) -> f32 {
@@ -177,6 +189,43 @@ extern "C" fn ffxQuery(_: *mut *mut c_void, desc: *mut Header) -> u32 {
     OK
 }
 
+fn normalize_camera(
+    raw_near: f32,
+    raw_far: f32,
+    raw_fov_rad: f32,
+    raw_frame_ms: f32,
+    ctx_flags: u32,
+) -> (f32, f32, f32, f32) {
+    let inverted = (ctx_flags & 0x08) != 0;
+    let infinite = (ctx_flags & 0x10) != 0;
+    let (mut near, mut far) = if inverted { (raw_far, raw_near) } else { (raw_near, raw_far) };
+    if near.is_finite() && far.is_finite() && near > 0.0 && far > 0.0 && near > far {
+        std::mem::swap(&mut near, &mut far);
+    }
+    if !near.is_finite() || near <= 0.0 {
+        near = 0.1;
+    }
+    if infinite || !far.is_finite() || far <= near || far > 1e6 {
+        far = (near * 100_000.0).clamp(10_000.0, 1e6);
+    }
+    let fov_deg = if raw_fov_rad.is_finite() && raw_fov_rad > 0.0 {
+        let deg = if raw_fov_rad <= std::f32::consts::PI {
+            raw_fov_rad.to_degrees()
+        } else {
+            raw_fov_rad
+        };
+        deg.clamp(1.0, 179.0)
+    } else {
+        60.0
+    };
+    let dt_s = if raw_frame_ms.is_finite() && raw_frame_ms > 0.0 {
+        (raw_frame_ms * 1e-3).clamp(0.001, 0.25)
+    } else {
+        0.0
+    };
+    (near, far, fov_deg, dt_s)
+}
+
 extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
     if context.is_null() || desc.is_null() { return PARAMETER; }
     // SAFETY: The application passes an active context and a dispatch descriptor.
@@ -203,6 +252,13 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
             | (u64::from(reset) << 16)
             | (u64::from(sharpen) << 17)
             | ((m as u64) << 18);
+        let (near_plane, far_plane, fov_deg, delta_time) = normalize_camera(
+            f32::from_bits(d.rest[13]),
+            f32::from_bits(d.rest[14]),
+            f32::from_bits(d.rest[15]),
+            f32::from_bits(d.rest[10]),
+            ctx.flags,
+        );
         let udesc = gdk_gpu::external::TemporalUpscale {
             color: d.resources[0].resource.cast(),
             depth: d.resources[1].resource.cast(),
@@ -217,6 +273,10 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
             mv_scale: [f32::from_bits(d.rest[2]), f32::from_bits(d.rest[3])],
             pre_exposure: f32::from_bits(d.rest[11]),
             sharpness: f32::from_bits(d.rest[9]),
+            near_plane,
+            far_plane,
+            fov_deg,
+            delta_time,
             flags,
         };
         if !gdk_gpu::external::temporal_upscale(d.list.cast(), &udesc) {
@@ -238,7 +298,15 @@ pub(super) fn module() -> HleModule {
 
 #[cfg(test)]
 mod tests {
-    use super::{UpscaleMode, jitter_offset, jitter_phases, mode_for, selected_for};
+    use super::{UpscaleMode, jitter_offset, jitter_phases, mode_for, normalize_camera, ratio_for, selected_for};
+
+    #[test]
+    fn native_renders_every_quality_at_output_size() {
+        assert_eq!(ratio_for(3, false), Some(2.0));
+        assert_eq!(ratio_for(3, true), Some(1.0));
+        assert_eq!(ratio_for(4, true), Some(1.0));
+        assert_eq!(ratio_for(5, true), None);
+    }
 
     #[test]
     fn metal_spatial_upscaler_defaults_on_for_metal() {
@@ -267,5 +335,34 @@ mod tests {
         let (jx0, jy0) = jitter_offset(0, 18, UpscaleMode::Temporal);
         assert!((jx0 - 0.0).abs() < 1e-6);
         assert!((jy0 - (1.0 / 3.0 - 0.5)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn camera_frustum_normalizes_inverted_infinite_and_radians() {
+        // Standard forward-Z, FOV in radians (60 deg), 33.3 ms frame delta.
+        let (n, f, fov, dt) = normalize_camera(0.1, 1000.0, std::f32::consts::FRAC_PI_3, 33.3, 0);
+        assert!((n - 0.1).abs() < 1e-6);
+        assert!((f - 1000.0).abs() < 1e-4);
+        assert!((fov - 60.0).abs() < 1e-3);
+        assert!((dt - 0.0333).abs() < 1e-5);
+
+        // Inverted-Z swaps near/far in FidelityFX (0x08).
+        let (n, f, fov, dt) = normalize_camera(1000.0, 0.15, 1.0, 83.3, 0x29);
+        assert!((n - 0.15).abs() < 1e-6);
+        assert!((f - 1000.0).abs() < 1e-4);
+        assert!((fov - 1.0_f32.to_degrees()).abs() < 1e-3);
+        assert!((dt - 0.0833).abs() < 1e-5);
+
+        // Infinite inverted-Z (0x08 | 0x10) with FLT_MAX or 0 far sentinel.
+        let (n, f, _, _) = normalize_camera(f32::MAX, 0.15, 1.0, 16.6, 0x39);
+        assert!((n - 0.15).abs() < 1e-6);
+        assert!(f > n && f.is_finite() && f <= 1e6);
+        let (n2, f2, _, _) = normalize_camera(0.0, 0.15, 1.0, 16.6, 0x39);
+        assert!((n2 - 0.15).abs() < 1e-6);
+        assert!(f2 > n2 && f2.is_finite() && f2 <= 1e6);
+
+        // Invalid / zero / NaN inputs fall back safely.
+        let (n, f, fov, dt) = normalize_camera(f32::NAN, 0.0, 0.0, 0.0, 0x29);
+        assert_eq!((n, f, fov, dt), (0.1, 10_000.0, 60.0, 0.0));
     }
 }

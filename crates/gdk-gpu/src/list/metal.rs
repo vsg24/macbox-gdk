@@ -347,6 +347,8 @@ pub(crate) struct Recording {
     stencil: u32,
     index: Option<(u64, u32, u32)>,
     pass: Option<PassKey>,
+    // The textures in the open encoder, before attachment views are applied.
+    pass_targets: [Handle; 9],
     /// Thread counts of the dispatch being bound (`DispatchX` counted in threads).
     thread_counts: [u32; 3],
     /// The title's vertex buffers by slot (pipelines with input layouts).
@@ -793,6 +795,14 @@ fn with_state(this: This, f: impl FnOnce(&mut Recording)) {
 /// Runs `f` with list `this`'s recording for command methods that may resolve
 /// title memory, pinning wraps directly into the current segment's `Pins`.
 fn with(this: This, f: impl FnOnce(&mut Recording)) {
+    let trace = crate::metal::frame_trace::counters().map(|counts| (counts, std::time::Instant::now()));
+    record_with_pins(this, f);
+    if let Some((counts, started)) = trace {
+        counts.list(started.elapsed());
+    }
+}
+
+fn record_with_pins(this: This, f: impl FnOnce(&mut Recording)) {
     // SAFETY: called from the list's own methods.
     let list = unsafe { &*this.cast::<List>() };
     let mut r = list.metal.lock().unwrap_or_else(|e| e.into_inner());
@@ -1173,15 +1183,7 @@ impl Recording {
     }
 
     fn open_pass_uses_handle(&self, handle: Handle) -> bool {
-        self.pass.is_some()
-            && (self
-                .colors
-                .iter()
-                .flatten()
-                .any(|c| crate::metal::texture::texture(c.resource).is_some_and(|t| t.handle == handle))
-                || self
-                    .depth
-                    .is_some_and(|d| crate::metal::texture::texture(d.resource).is_some_and(|t| t.handle == handle)))
+        self.pass.is_some() && self.pass_targets.contains(&handle)
     }
 
     fn emit_barrier_with_res(&mut self, flags: u64, res: &[(Handle, Option<(u64, u64)>)]) {
@@ -1560,6 +1562,9 @@ impl Recording {
         };
         if let Some(to_depth) = copy {
             self.end_pass();
+            // A deferred clear counts as a depth write as soon as it is
+            // recorded. Materialize it before moving the contents between sides.
+            self.flush_clears_for_handle(t.handle);
             if t.record_twin_sync(to_depth, &mut self.current.stream) {
                 self.current.keep.push(t.clone());
             }
@@ -1992,7 +1997,8 @@ impl Recording {
             depth: self.depth.map(|r| r.key()),
             no_target_size,
         };
-        if self.pass == Some(key) {
+        // A draw can sample a cleared texture while keeping the same render targets.
+        if self.pass == Some(key) && self.pending_clears.is_empty() {
             return true;
         }
         self.end_pass();
@@ -2031,13 +2037,12 @@ impl Recording {
         if let Some((_, ref t, _, _, _, _, writes)) = depth {
             self.use_depth_twin(t, crate::metal::texture::DEPTH, writes);
         }
-        let mut depth = depth.map(|(mut a, t, dims, slice_count, view_format, stencil, writes)| {
+        let depth = depth.map(|(a, t, dims, slice_count, view_format, stencil, _)| {
             size = smallest(size, dims);
             let eff_layers = if t.kind == crate::metal::texture::kind::THREE && a.slice > 0 { 1 } else { slice_count };
             layers = layers.min(eff_layers);
-            if !writes {
-                a.store = 1;
-            }
+            // Read-only DSV flags affect write tracking. Metal must still
+            // preserve the attachment, including a clear folded into this pass.
             (a, t, view_format, stencil)
         });
         if layers == u32::MAX || layers == 0 {
@@ -2056,10 +2061,12 @@ impl Recording {
                 layers = 1;
             }
         }
+        let mut pass_targets = [0; 9];
         let mut colors = Vec::with_capacity(color_meta.len());
-        for entry in color_meta {
+        for (i, entry) in color_meta.into_iter().enumerate() {
             let (a, clear_color) = match entry {
                 Some((mut a, t, slice_count, view_format)) => {
+                    pass_targets[i] = t.handle;
                     let orig_tex = a.texture;
                     let orig_slice = a.slice;
                     let mut cval = [0.0; 4];
@@ -2092,7 +2099,8 @@ impl Recording {
             };
             colors.push((a, clear_color));
         }
-        let depth = depth.take().map(|(mut a, t, view_format, stencil)| {
+        let depth = depth.map(|(mut a, t, view_format, stencil)| {
+            pass_targets[8] = t.handle;
             let orig_tex = a.texture;
             let orig_slice = a.slice;
             let mut d_load = 0u8;
@@ -2157,6 +2165,7 @@ impl Recording {
             layers,
         );
         self.pass = Some(key);
+        self.pass_targets = pass_targets;
         self.reset_pass_state();
         true
     }
@@ -2884,6 +2893,10 @@ pub(crate) fn temporal_upscale(list: This, desc: &crate::external::TemporalUpsca
             mv_scale = ?desc.mv_scale,
             pre_exposure = desc.pre_exposure,
             sharpness = desc.sharpness,
+            near_plane = desc.near_plane,
+            far_plane = desc.far_plane,
+            fov_deg = desc.fov_deg,
+            delta_time = desc.delta_time,
             flags = format_args!("{:#x}", desc.flags),
             "MetalFX upscaling first dispatch"
         );
@@ -2920,6 +2933,7 @@ pub(crate) fn temporal_upscale(list: This, desc: &crate::external::TemporalUpsca
             desc.mv_scale,
             desc.pre_exposure,
             desc.sharpness,
+            [desc.near_plane, desc.far_plane, desc.fov_deg, desc.delta_time],
             desc.flags,
         );
         r.current.stream.barrier();
@@ -3566,6 +3580,32 @@ extern "system" fn barrier_groups(this: This, count: u32, groups_ptr: *const u8)
     });
 }
 
+/// The width of each channel of an integer view format, for its clear
+/// values; 32 for formats that aren't 8-, 16- or 10:10:10:2-bit integers.
+fn integer_channel_bits(view_format: u64) -> [u32; 4] {
+    match view_format {
+        format::mtl::R8_UINT | format::mtl::RG8_UINT | format::mtl::RGBA8_UINT | format::mtl::R8_SINT
+        | format::mtl::RG8_SINT | format::mtl::RGBA8_SINT => [8; 4],
+        format::mtl::R16_UINT | format::mtl::RG16_UINT | format::mtl::RGBA16_UINT | format::mtl::R16_SINT
+        | format::mtl::RG16_SINT | format::mtl::RGBA16_SINT => [16; 4],
+        format::mtl::RGB10A2_UINT => [10, 10, 10, 2],
+        _ => [32; 4],
+    }
+}
+
+/// The words a partial clear writes for `colour` in a view of `view_format`:
+/// the float's bits for float and normalized formats (`type_off` 0), and for
+/// unsigned (1) and signed (2) integers the closest value in each channel's
+/// range (D3D11.3 5.2.3.1, [`crate::int_clear`]).
+fn clear_words(view_format: u64, type_off: u64, colour: [f32; 4]) -> [u32; 4] {
+    let bits = integer_channel_bits(view_format);
+    match type_off {
+        1 => std::array::from_fn(|i| crate::int_clear::unsigned(colour[i], bits[i])),
+        2 => std::array::from_fn(|i| crate::int_clear::signed(colour[i], bits[i]) as u32),
+        _ => colour.map(f32::to_bits),
+    }
+}
+
 extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], count: u32, rects: *const super::Rect) {
     let Some(record) = crate::descriptor::rtv_record(handle) else { return };
     // SAFETY: four floats.
@@ -3584,25 +3624,7 @@ extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], co
                     && rects[0].right >= size.0 as i32
                     && rects[0].bottom >= size.1 as i32);
             let first = a.slice;
-            let type_off = match view_format {
-                format::mtl::R8_UINT | format::mtl::R16_UINT | format::mtl::R32_UINT | format::mtl::RG8_UINT
-                | format::mtl::RG16_UINT | format::mtl::RG32_UINT | format::mtl::RGBA8_UINT
-                | format::mtl::RGBA16_UINT | format::mtl::RGBA32_UINT | format::mtl::RGB10A2_UINT => 1,
-                format::mtl::R8_SINT | format::mtl::R16_SINT | format::mtl::R32_SINT | format::mtl::RG8_SINT
-                | format::mtl::RG16_SINT | format::mtl::RG32_SINT | format::mtl::RGBA8_SINT
-                | format::mtl::RGBA16_SINT | format::mtl::RGBA32_SINT => 2,
-                _ => 0,
-            };
-            // An integer clear a load action's colour cannot carry exactly
-            // (R32_UINT cleared to +inf, which D3D saturates to all
-            // ones) is written as integers instead.
-            let inexact = type_off != 0 && colour.iter().any(|c| !(c.abs() < 16_777_216.0));
-            if (!full_clear || inexact) && format::shader_writable(view_format) && t.usage & 2 != 0 {
-                let rects: &[super::Rect] = if full_clear {
-                    &[super::Rect { left: 0, top: 0, right: size.0 as i32, bottom: size.1 as i32 }]
-                } else {
-                    rects
-                };
+            if !full_clear && format::shader_writable(view_format) && t.usage & 2 != 0 {
                 r.end_pass();
                 r.flush_clears_for_handle(t.handle);
                 let kind = if slice_count > 1 && t.kind != crate::metal::texture::kind::THREE {
@@ -3619,11 +3641,16 @@ extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], co
                         crate::metal::texture::kind::THREE => 7,
                         _ => 1,
                     };
-                    let vals = match type_off {
-                        1 => colour.map(|c| c as u32),
-                        2 => colour.map(|c| (c as i32) as u32),
-                        _ => colour.map(f32::to_bits),
+                    let type_off = match view_format {
+                        format::mtl::R8_UINT | format::mtl::R16_UINT | format::mtl::R32_UINT | format::mtl::RG8_UINT
+                        | format::mtl::RG16_UINT | format::mtl::RG32_UINT | format::mtl::RGBA8_UINT
+                        | format::mtl::RGBA16_UINT | format::mtl::RGBA32_UINT | format::mtl::RGB10A2_UINT => 1,
+                        format::mtl::R8_SINT | format::mtl::R16_SINT | format::mtl::R32_SINT | format::mtl::RG8_SINT
+                        | format::mtl::RG16_SINT | format::mtl::RG32_SINT | format::mtl::RGBA8_SINT
+                        | format::mtl::RGBA16_SINT | format::mtl::RGBA32_SINT => 2,
+                        _ => 0,
                     };
+                    let vals = clear_words(view_format, type_off, colour);
                     let z_param = if kind == crate::metal::texture::kind::THREE {
                         u64::from(slice_count) | (u64::from(first) << 32)
                     } else {
@@ -3745,6 +3772,9 @@ extern "system" fn copy_buffer_region(this: This, dst: This, dst_offset: u64, sr
     let (Some((to, _)), Some((from, _))) = (crate::resource::buffer_bytes(dst), crate::resource::buffer_bytes(src)) else {
         return;
     };
+    if len != 0 {
+        crate::metal::pages::name_holding(to as u64 + dst_offset, len);
+    }
     copy_memory(this, to as u64 + dst_offset, from as u64 + src_offset, len, 0);
 }
 
@@ -4863,7 +4893,7 @@ pub(super) const fn table(newer: bool) -> [*const (); 160] {
 mod tests {
     use super::*;
     use super::super::CopyLocation;
-    use crate::resource::{PlacedFootprint, buffer_bytes, test_buffer, test_texture, texture_memory};
+    use crate::resource::{PlacedFootprint, buffer_bytes, test_buffer, test_texture, test_texture_with_flags, texture_memory};
 
     /// Texture copies as the recorder records them, run on the GPU (under
     /// Wine with the bridge; else SKIPPED): a box of title texture A into B
@@ -4884,6 +4914,136 @@ mod tests {
         assert_eq!(view_level_and_slice(&[0, 0, 0, 3, 3, 3, 3], true), (0, 0), "no description: the whole");
         assert_eq!(smallest((0, 0), (64, 32)), (64, 32));
         assert_eq!(smallest((1280, 720), (640, 1080)), (640, 720));
+    }
+
+    fn depth_view(resource: This, flags: u32, slot: &mut [u64; 16]) -> u64 {
+        let desc = [55, 3, flags, 0, 0, 0]; // D16_UNORM, Texture2D, mip 0.
+        let handle = slot.as_mut_ptr() as u64;
+        crate::descriptor::create_dsv(std::ptr::null(), resource, &desc, handle);
+        handle
+    }
+
+    fn depth_target() -> This {
+        test_texture_with_flags(16, 16, 55, 0, 2) // D16_UNORM, ALLOW_DEPTH_STENCIL.
+    }
+
+    fn depth_test_list() -> (This, This) {
+        use super::super::{ALLOCATOR_IIDS, LIST_IIDS, create_allocator, new_list};
+        let null = std::ptr::null();
+        let (mut allocator, mut list) = (null, null);
+        assert_eq!(create_allocator(null, 0, &ALLOCATOR_IIDS[0], &mut allocator), 0);
+        assert_eq!(new_list(0, allocator, null, &LIST_IIDS[1], &mut list), 0);
+        (list, allocator)
+    }
+
+    #[test]
+    fn depth_clear_orders_against_the_open_pass_after_rebinding_targets() {
+        use std::ptr::null;
+        if crate::metal::metal().is_none() {
+            println!("SKIPPED depth_clear_orders_against_the_open_pass_after_rebinding_targets: no Metal bridge");
+            return;
+        }
+        let (list, allocator) = depth_test_list();
+        let mut slot = [0; 16];
+        let depth = depth_view(depth_target(), 0, &mut slot);
+        targets(list, 0, null(), 0, &depth);
+        with_state(list, |r| assert!(r.pass()));
+
+        // OMSetRenderTargets changes the next draw. The previous encoder is
+        // still open on this depth target when ClearDepthStencilView is called.
+        targets(list, 0, null(), 0, null());
+        clear_dsv(list, depth, 1, 0.25, 0, 0, null());
+        targets(list, 0, null(), 0, &depth);
+        with_state(list, |r| {
+            assert!(r.pass());
+            assert!(r.pending_clears.is_empty(), "the clear must precede the next draw");
+        });
+        super::super::list_release(list);
+        super::super::allocator_release(allocator);
+    }
+
+    #[test]
+    fn off_target_depth_clear_precedes_the_next_draw_in_the_same_pass() {
+        use std::ptr::null;
+        if crate::metal::metal().is_none() {
+            println!("SKIPPED off_target_depth_clear_precedes_the_next_draw_in_the_same_pass: no Metal bridge");
+            return;
+        }
+        let (list, allocator) = depth_test_list();
+        let (mut draw_slot, mut shadow_slot) = ([0; 16], [0; 16]);
+        let draw_depth = depth_view(depth_target(), 0, &mut draw_slot);
+        let shadow_depth = depth_view(depth_target(), 0, &mut shadow_slot);
+        targets(list, 0, null(), 0, &draw_depth);
+        with_state(list, |r| assert!(r.pass()));
+
+        // A subsequent draw may sample the shadow texture while keeping its
+        // current render targets. The shadow clear must run first.
+        clear_dsv(list, shadow_depth, 1, 0.25, 0, 0, null());
+        with_state(list, |r| {
+            assert!(r.pass());
+            assert!(r.pending_clears.is_empty(), "the sampled depth clear must precede the next draw");
+        });
+        super::super::list_release(list);
+        super::super::allocator_release(allocator);
+    }
+
+    #[test]
+    fn depth_to_twin_sync_copies_the_pending_clear() {
+        use std::ptr::null;
+        use crate::metal::texture::TWIN;
+        let Some(m) = crate::metal::metal() else {
+            println!("SKIPPED depth_to_twin_sync_copies_the_pending_clear: no Metal bridge");
+            return;
+        };
+        let (list, allocator) = depth_test_list();
+        let resource = depth_target();
+        let texture = crate::metal::texture::texture(resource).expect("depth texture");
+        let twin = &texture.depth_twin().expect("depth twin").planes[0];
+        let readback = m.new_buffer(65536).expect("readback buffer");
+        let mut slot = [0; 16];
+        let depth = depth_view(resource, 0, &mut slot);
+        clear_dsv(list, depth, 1, 0.75, 0, 0, null());
+        with_state(list, Recording::flush_pending_clears);
+
+        clear_dsv(list, depth, 1, 1.0, 0, 0, null());
+        with_state(list, |r| {
+            r.use_depth_twin(&texture, TWIN, false);
+            r.current.stream.download(twin.handle, 0, 0, [0; 3], [16, 16, 1], readback.handle, 0, 256, 4096);
+            r.close();
+            let serial = m.submit_words(r.done[0].stream.words()).expect("submit");
+            assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+        });
+        // SAFETY: the GPU has completed the download into this live buffer.
+        let value = unsafe { (readback.cpu as *const u16).read() };
+        assert_eq!(value, u16::MAX, "the twin must contain the new clear depth");
+        m.release(readback.handle);
+        super::super::list_release(list);
+        super::super::allocator_release(allocator);
+    }
+
+    #[test]
+    fn read_only_depth_pass_stores_a_folded_clear() {
+        use std::ptr::null;
+        if crate::metal::metal().is_none() {
+            println!("SKIPPED read_only_depth_pass_stores_a_folded_clear: no Metal bridge");
+            return;
+        }
+        let (list, allocator) = depth_test_list();
+        let texture = depth_target();
+        let (mut write_slot, mut read_slot) = ([0; 16], [0; 16]);
+        let write = depth_view(texture, 0, &mut write_slot);
+        let read = depth_view(texture, 1, &mut read_slot);
+        clear_dsv(list, write, 1, 0.25, 0, 0, null());
+        targets(list, 0, null(), 0, &read);
+        with_state(list, |r| {
+            assert!(r.pass());
+            let words = r.current.stream.words();
+            assert_eq!(words[0] & 0xffff, crate::metal::stream::Kind::Pass as u64);
+            assert_eq!(words[43], 1, "depth load must clear and depth store must preserve it");
+            assert_eq!(words[44], u64::from(0.25f32.to_bits()));
+        });
+        super::super::list_release(list);
+        super::super::allocator_release(allocator);
     }
 
     #[test]
@@ -4960,7 +5120,7 @@ mod tests {
             flags: RootLayout::flags_for(true),
         };
         let container = with_root_signature(ROOT_VIEW, &layout.serialize()).expect("container");
-        let pipeline = match m.compute_pipeline(&container) {
+        let pipeline = match m.compute_pipeline(&container, false) {
             Ok(p) => p,
             Err(e) if e.contains("MACBOX_MSC_LIB") => {
                 println!("SKIPPED {name}: {e}");
@@ -5125,5 +5285,31 @@ mod tests {
         assert!(pins.is_empty(), "idle segment with buried handle should unpin");
         assert!(pins.had_miss, "released segment must force re-resolution");
         assert!(!memory::segment_valid(&pins, 1, 0));
+    }
+
+    #[test]
+    fn partial_clears_of_integer_views_take_the_closest_value_in_each_channel() {
+        use crate::metal::format::mtl;
+        assert_eq!(clear_words(mtl::RGBA8_UINT, 1, [300.0, 1.5, -1.0, f32::INFINITY]), [255, 2, 0, 255]);
+        assert_eq!(clear_words(mtl::RGBA8_SINT, 2, [-1.0, 200.0, -200.0, 1.5]), [-1i32 as u32, 127, -128i32 as u32, 2]);
+        assert_eq!(clear_words(mtl::RGB10A2_UINT, 1, [2000.0, 0.5, 2.5, 7.0]), [1023, 0, 2, 3]);
+        assert_eq!(clear_words(mtl::RG16_SINT, 2, [-40000.0, 40000.0, -1.5, 0.0]), [-32768i32 as u32, 32767, -2i32 as u32, 0]);
+        assert_eq!(clear_words(mtl::R32_UINT, 1, [f32::INFINITY, f32::NAN, 2.5, 0.0]), [u32::MAX, 0, 2, 0]);
+        assert_eq!(
+            clear_words(mtl::RGBA32_SINT, 2, [f32::NAN, f32::NEG_INFINITY, f32::INFINITY, -2.5]),
+            [0, i32::MIN as u32, i32::MAX as u32, -2i32 as u32]
+        );
+        // Float formats keep the float's bits.
+        assert_eq!(clear_words(mtl::RGBA16_FLOAT, 0, [1.0, -0.5, 2.5, 0.0]), [1.0f32, -0.5, 2.5, 0.0].map(f32::to_bits));
+        // Every integer view format's channel widths.
+        let eight = [mtl::R8_UINT, mtl::RG8_UINT, mtl::RGBA8_UINT, mtl::R8_SINT, mtl::RG8_SINT, mtl::RGBA8_SINT];
+        let sixteen = [mtl::R16_UINT, mtl::RG16_UINT, mtl::RGBA16_UINT, mtl::R16_SINT, mtl::RG16_SINT, mtl::RGBA16_SINT];
+        let thirty_two = [mtl::R32_UINT, mtl::RG32_UINT, mtl::RGBA32_UINT, mtl::R32_SINT, mtl::RG32_SINT, mtl::RGBA32_SINT];
+        for (formats, bits) in [(&eight, 8), (&sixteen, 16), (&thirty_two, 32)] {
+            for &f in formats {
+                assert_eq!(integer_channel_bits(f), [bits; 4], "format {f}");
+            }
+        }
+        assert_eq!(integer_channel_bits(mtl::RGB10A2_UINT), [10, 10, 10, 2]);
     }
 }

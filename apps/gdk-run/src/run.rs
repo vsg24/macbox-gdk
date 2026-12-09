@@ -147,8 +147,8 @@ pub fn run(
     }
     // Masked stores redone as plain stores Rosetta can resume, so fault
     // tracking (`MACBOX_FAULT_TRACKING=1`) can run under Rosetta.
-    if let (Some(which), Some(original)) = (patching, original) {
-        let wanted = gdk_loader::masked::wanted_from(Some(&which));
+    if let (Some(which), Some(original)) = (patching.as_deref(), original) {
+        let wanted = gdk_loader::masked::wanted_from(Some(which));
         let n =
             gdk_loader::masked::patch(image.base() as u64, image.info(), &original, &wanted);
         println!("masked stores  {n} patched to plain stores");
@@ -182,6 +182,11 @@ pub fn run(
     );
     // The console's fixed drives: the package as `G:`, temporary files `T:`.
     gdk_hle::modules::files::mount_at('G', title_dir);
+    if let Some(overlay) = std::env::var_os("MACBOX_PACKAGE_OVERLAY").filter(|v| !v.is_empty()) {
+        let overlay = std::path::Path::new(&overlay);
+        gdk_hle::modules::files::mount_overlay('G', overlay);
+        println!("package overlay {}", overlay.display());
+    }
     let temp = cfg.data_subdir(&format!("{:08X}/temp", title.id))?;
     gdk_hle::modules::files::mount_at('T', &temp);
     gdk_hle::runtime::set_title(gdk_hle::runtime::Title { storage, ..title });
@@ -195,6 +200,24 @@ pub fn run(
         println!("title dll      {name} at {:#x}", dll.base());
         gdk_hle::runtime::set_image_path(dll.base(), &title_dir.join(name));
         gdk_gpu::pipeline::note_title_dll(name, dll.base(), dll.info().size_of_image as usize);
+    }
+    // The title's own DLLs store into tracked memory too (a video decoder's
+    // planes): their masked stores need the same rewrite as the
+    // executable's, or Rosetta stalls the thread at the first one that
+    // faults partway and leaves its frame half written. RVAs named in
+    // `MACBOX_PATCH_MASKED` are the executable's; the DLLs take every
+    // masked store their scan finds.
+    if patching.is_some() {
+        let wanted = gdk_loader::masked::Wanted { all: true, rvas: Vec::new() };
+        for (name, dll) in &dlls {
+            let Ok(file) = std::fs::read(title_dir.join(name)) else { continue };
+            let found = gdk_loader::masked::masked_stores(dll.info(), &file);
+            if found.is_empty() {
+                continue;
+            }
+            let n = gdk_loader::masked::patch(dll.base() as u64, dll.info(), &file, &wanted);
+            println!("masked stores  {name}: {n} of {} patched to plain stores", found.len());
+        }
     }
     let imported: Vec<&str> = image
         .info()

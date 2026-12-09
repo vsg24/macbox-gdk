@@ -68,7 +68,9 @@ if [ "$MACBOX_GPU" = metal ]; then
     case "$(/bin/realpath "$WINE")" in
         *.app/Contents/SharedSupport/CrossOver/*) d MACBOX_METAL_ARCHIVE_WRITE 0 ;;
     esac
-    d MACBOX_UNIX_WATCH 1
+    # 0: the Unix write-watch fast path (b2701cc) left some interior scenes dark
+    # on some launches.
+    d MACBOX_UNIX_WATCH 0
     d MACBOX_METAL_RETINA 0
     d MACBOX_METAL_RT_COMPRESS 0
     d MACBOX_METAL_LAZY_CPU_WRAPS 0
