@@ -2344,6 +2344,90 @@ static int fg_mv_scale_custom;
 static float fg_mv_sx = 1.0f, fg_mv_sy = 1.0f;
 
 #if MACBOX_HAVE_MFX_FG
+static int fg_detail_format(MTLPixelFormat format)
+{
+    return format == MTLPixelFormatRGBA8Unorm || format == MTLPixelFormatBGRA8Unorm
+        || format == MTLPixelFormatRGBA16Float;
+}
+
+// Restore narrow contrast features where the rendered frames agree after
+// motion alignment. MetalFX can erase these even with valid input motion.
+static void fg_restore_detail(
+    id<MTLCommandBuffer> cb, id<MTLTexture> cur, id<MTLTexture> prev, id<MTLTexture> motion,
+    id<MTLTexture> out, float mv_sx, float mv_sy)
+{
+    if (!fg_detail_format(out.pixelFormat) || !(out.usage & MTLTextureUsageShaderWrite)
+        || cur.width != out.width || cur.height != out.height
+        || prev.width != out.width || prev.height != out.height
+        || out == cur || out == prev || out == motion
+        || !(cur.usage & MTLTextureUsageShaderRead) || !(prev.usage & MTLTextureUsageShaderRead)
+        || !(motion.usage & MTLTextureUsageShaderRead)) return;
+
+    static id<MTLComputePipelineState> pipeline;
+    static int tried;
+    if (!tried) {
+        tried = 1;
+        static NSString *const source =
+            @"#include <metal_stdlib>\n"
+            @"using namespace metal;\n"
+            @"constexpr sampler linear_color(coord::normalized, address::clamp_to_edge, filter::linear);\n"
+            @"static inline float luminance(float3 rgb) { return dot(rgb, float3(0.2126f, 0.7152f, 0.0722f)); }\n"
+            @"static inline bool line(texture2d<float> image, float2 uv, float mid, float2 step) {\n"
+            @"    float a = mid - luminance(image.sample(linear_color, uv - step).rgb);\n"
+            @"    float b = mid - luminance(image.sample(linear_color, uv + step).rgb);\n"
+            @"    return (a > 0.08f && b > 0.08f) || (a < -0.08f && b < -0.08f);\n"
+            @"}\n"
+            @"kernel void fg_detail(texture2d<float> cur [[texture(0)]], texture2d<float> prev [[texture(1)]],\n"
+            @"    texture2d<float, access::read> motion [[texture(2)]],\n"
+            @"    texture2d<float, access::write> out [[texture(3)]],\n"
+            @"    constant float2 &mv_scale [[buffer(0)]], uint2 p [[thread_position_in_grid]]) {\n"
+            @"    uint2 size = uint2(out.get_width(), out.get_height());\n"
+            @"    if (any(p >= size)) return;\n"
+            @"    uint2 motion_size = uint2(motion.get_width(), motion.get_height());\n"
+            @"    float2 uv = (float2(p) + 0.5f) / float2(size);\n"
+            @"    uint2 sp = min(uint2(uv * float2(motion_size)), motion_size - 1);\n"
+            @"    float2 shift = 0.5f * motion.read(sp).xy * mv_scale / float2(motion_size);\n"
+            @"    float2 cur_uv = uv - shift, prev_uv = uv + shift;\n"
+            @"    float2 radius = 2.0f / float2(size);\n"
+            @"    if (any(cur_uv < radius) || any(cur_uv > 1.0f - radius)\n"
+            @"        || any(prev_uv < radius) || any(prev_uv > 1.0f - radius)) return;\n"
+            @"    float4 a = cur.sample(linear_color, cur_uv);\n"
+            @"    float luma_a = luminance(a.rgb);\n"
+            @"    float2 dx = float2(radius.x, 0.0f), dy = float2(0.0f, radius.y);\n"
+            @"    bool line_x = line(cur, cur_uv, luma_a, dx);\n"
+            @"    bool line_y = line(cur, cur_uv, luma_a, dy);\n"
+            @"    if (!line_x && !line_y) return;\n"
+            @"    float4 b = prev.sample(linear_color, prev_uv);\n"
+            @"    if (any(abs(a.rgb - b.rgb) > 0.08f)) return;\n"
+            @"    float luma_b = luminance(b.rgb);\n"
+            @"    if ((line_x && line(prev, prev_uv, luma_b, dx)) || (line_y && line(prev, prev_uv, luma_b, dy)))\n"
+            @"        out.write((a + b) * 0.5f, p);\n"
+            @"}\n";
+        NSError *err = nil;
+        id<MTLLibrary> library = [device newLibraryWithSource:source options:nil error:&err];
+        id<MTLFunction> fn = [library newFunctionWithName:@"fg_detail"];
+        if (fn) pipeline = [device newComputePipelineStateWithFunction:fn error:&err];
+        if (!pipeline) fprintf(stderr, "macbox_metal: fg detail pipeline failed: %s\n",
+                err.localizedDescription.UTF8String ?: "?");
+    }
+    if (!pipeline) return;
+
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    if (error_info_level() > 0) enc.label = @"fg-detail";
+    [enc waitForFence:fence];
+    [enc setComputePipelineState:pipeline];
+    [enc setTexture:cur atIndex:0];
+    [enc setTexture:prev atIndex:1];
+    [enc setTexture:motion atIndex:2];
+    [enc setTexture:out atIndex:3];
+    float scale[2] = { mv_sx, mv_sy };
+    [enc setBytes:scale length:sizeof(scale) atIndex:0];
+    [enc dispatchThreadgroups:MTLSizeMake((out.width + 15) / 16, (out.height + 7) / 8, 1)
+            threadsPerThreadgroup:MTLSizeMake(16, 8, 1)];
+    [enc updateFence:fence];
+    [enc endEncoding];
+}
+
 struct mfx_fg_entry {
     int used;
     int failed;
@@ -2647,10 +2731,10 @@ struct fg_snap_args {
 // resamples active DRS rect `src_w x src_h` into fixed `dst_w x dst_h` (avoiding
 // per-DRS-step texture/residency/interpolator churn), converts depth to R32Float,
 // skips far-sky sentinels in O(1), inpaints non-sky sentinel MVs (e.g. -10000.0)
-// from the closest-depth valid neighbor (3x3 first, 7x7 fallback), applies
-// depth-first 4-neighbor foreground velocity dilation on silhouette edges, and
+// from the closest-depth valid neighbor (3x3 first, 7x7 fallback), and
 // attenuates border-exiting MVs when `p + 0.5*mv` hits a closer occluder or
-// divergent perspective flow.
+// divergent perspective flow. Keep valid motion paired with its own depth:
+// borrowing foreground motion across a silhouette can erase thin geometry.
 static id<MTLComputePipelineState> mfx_fg_snap_pipeline(int depth_is_r32f)
 {
     int idx = depth_is_r32f ? 1 : 0;
@@ -2711,23 +2795,9 @@ static id<MTLComputePipelineState> mfx_fg_snap_pipeline(int depth_is_r32f)
         @"    }\n"
         @"    float4 best_m = bad ? float4(0.0f) : m0;\n"
         @"    float best_d = bad ? (a.depth_rev != 0u ? -1.0f : 2.0f) : d_clean;\n"
-        @"    int sx = int(sp.x), sy = int(sp.y);\n"
-        @"    int sw = int(a.src_w) - 1, sh = int(a.src_h) - 1;\n"
-        @"    if (!bad) {\n"
-        @"        uint2 n4[4] = {\n"
-        @"            uint2(uint(max(0, sx - 1)), sp.y),\n"
-        @"            uint2(uint(min(sw, sx + 1)), sp.y),\n"
-        @"            uint2(sp.x, uint(max(0, sy - 1))),\n"
-        @"            uint2(sp.x, uint(min(sh, sy + 1))),\n"
-        @"        };\n"
-        @"        for (int k = 0; k < 4; k++) {\n"
-        @"            float nd = src_d.read(n4[k]);\n"
-        @"            if (isfinite(nd) && depth_closer_margin(nd, best_d, a.depth_rev)) {\n"
-        @"                float4 nm = src_m.read(n4[k]);\n"
-        @"                if (!mv_is_bad(nm, a)) { best_d = nd; best_m = nm; }\n"
-        @"            }\n"
-        @"        }\n"
-        @"    } else {\n"
+        @"    if (bad) {\n"
+        @"        int sx = int(sp.x), sy = int(sp.y);\n"
+        @"        int sw = int(a.src_w) - 1, sh = int(a.src_h) - 1;\n"
         @"        bool found = false;\n"
         @"        int x0 = max(0, sx - 1), x1 = min(sw, sx + 1);\n"
         @"        int y0 = max(0, sy - 1), y1 = min(sh, sy + 1);\n"
@@ -2803,23 +2873,9 @@ static id<MTLComputePipelineState> mfx_fg_snap_pipeline(int depth_is_r32f)
         @"    }\n"
         @"    float4 best_m = bad ? float4(0.0f) : m0;\n"
         @"    float best_d = bad ? (a.depth_rev != 0u ? -1.0f : 2.0f) : d_clean;\n"
-        @"    int sx = int(sp.x), sy = int(sp.y);\n"
-        @"    int sw = int(a.src_w) - 1, sh = int(a.src_h) - 1;\n"
-        @"    if (!bad) {\n"
-        @"        uint2 n4[4] = {\n"
-        @"            uint2(uint(max(0, sx - 1)), sp.y),\n"
-        @"            uint2(uint(min(sw, sx + 1)), sp.y),\n"
-        @"            uint2(sp.x, uint(max(0, sy - 1))),\n"
-        @"            uint2(sp.x, uint(min(sh, sy + 1))),\n"
-        @"        };\n"
-        @"        for (int k = 0; k < 4; k++) {\n"
-        @"            float nd = src_d.read(n4[k]).r;\n"
-        @"            if (isfinite(nd) && depth_closer_margin(nd, best_d, a.depth_rev)) {\n"
-        @"                float4 nm = src_m.read(n4[k]);\n"
-        @"                if (!mv_is_bad(nm, a)) { best_d = nd; best_m = nm; }\n"
-        @"            }\n"
-        @"        }\n"
-        @"    } else {\n"
+        @"    if (bad) {\n"
+        @"        int sx = int(sp.x), sy = int(sp.y);\n"
+        @"        int sw = int(a.src_w) - 1, sh = int(a.src_h) - 1;\n"
         @"        bool found = false;\n"
         @"        int x0 = max(0, sx - 1), x1 = min(sw, sx + 1);\n"
         @"        int y0 = max(0, sy - 1), y1 = min(sh, sy + 1);\n"
@@ -3288,6 +3344,7 @@ static NTSTATUS present(void *p)
                             in_w, in_h, out_w, out_h);
                         MTLTextureUsage col_u = fg ? (MTLTextureUsageShaderRead | fg.colorTextureUsage) : 0;
                         MTLTextureUsage out_u = fg ? (MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget | fg.outputTextureUsage) : 0;
+                        if (fg && fg_detail_format(asrc.pixelFormat)) out_u |= MTLTextureUsageShaderWrite;
                         int prev_matches = fg
                             && (fg_depth_r32f.usage & fg.depthTextureUsage) == fg.depthTextureUsage
                             && (fg_motion_snap.usage & fg.motionTextureUsage) == fg.motionTextureUsage
@@ -3422,6 +3479,9 @@ static NTSTATUS present(void *p)
                                 fg.depthReversed = fg_snap_depth_rev ? YES : NO;
                                 fg.fence = fence;
                                 [fg encodeToCommandBuffer:cb_interp];
+                                if (!fg.shouldResetHistory) {
+                                    fg_restore_detail(cb_interp, cur_c, fg_prev_color, fg_motion_snap, out_c, mv_sx, mv_sy);
+                                }
                                 fg.colorTexture = nil;
                                 fg.prevColorTexture = nil;
                                 fg.depthTexture = nil;
@@ -3584,6 +3644,7 @@ static NTSTATUS present(void *p)
                         && (fg_motion_snap.usage & fg.motionTextureUsage) == fg.motionTextureUsage) {
                         MTLTextureUsage col_u = MTLTextureUsageShaderRead | fg.colorTextureUsage;
                         MTLTextureUsage out_u = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget | fg.outputTextureUsage;
+                        if (fg_detail_format(src.pixelFormat)) out_u |= MTLTextureUsageShaderWrite;
                         int prev_matches = atomic_load_explicit(&fg_prev_ready, memory_order_acquire)
                             && fg_prev_color != nil
                             && fg_prev_w == (u64)out_w && fg_prev_h == (u64)out_h
@@ -3719,6 +3780,9 @@ static NTSTATUS present(void *p)
                                 fg.depthReversed = fg_snap_depth_rev ? YES : NO;
                                 fg.fence = fence;
                                 [fg encodeToCommandBuffer:cb_interp];
+                                if (!fg.shouldResetHistory) {
+                                    fg_restore_detail(cb_interp, cur_c, fg_prev_color, fg_motion_snap, out_c, mv_sx, mv_sy);
+                                }
                                 fg.colorTexture = nil;
                                 fg.prevColorTexture = nil;
                                 fg.depthTexture = nil;

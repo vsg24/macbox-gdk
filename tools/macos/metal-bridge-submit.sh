@@ -2166,6 +2166,9 @@ static NTSTATUS submit(void *p)
                             fg.fence = fence;
                             id<MTLCommandBuffer> mfx_cb = new_command_buffer(queue, 1, @"mfx-fg");
                             [fg encodeToCommandBuffer:mfx_cb];
+                            if (!ui_t && !reset_hist) {
+                                fg_restore_detail(mfx_cb, color_t, prev_t, use_motion, out_t, cmd_mv_sx, cmd_mv_sy);
+                            }
                             fg.colorTexture = nil;
                             fg.prevColorTexture = nil;
                             fg.depthTexture = nil;

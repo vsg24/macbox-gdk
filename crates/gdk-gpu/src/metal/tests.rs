@@ -2730,6 +2730,123 @@ fn metalfx_frame_interpolator_guards_border_exit_occlusion_and_preserves_pan() {
     }
 }
 
+#[test]
+fn metalfx_frame_interpolator_keeps_a_thin_line_next_to_moving_geometry() {
+    use super::stream::MetalfxInterpolate;
+    let Some(m) = bridge("metalfx_frame_interpolator_keeps_a_thin_line_next_to_moving_geometry") else { return };
+    const IW: u32 = 160;
+    const IH: u32 = 96;
+    const OW: u32 = IW * 2;
+    const OH: u32 = IH * 2;
+    const LINE_X: u32 = 70;
+    const MOVE: u32 = 16;
+    let make = |w: u32, h: u32, format, usage| {
+        m.texture(TextureArgs {
+            kind: texture::kind::TWO,
+            format,
+            width: u64::from(w),
+            height: u64::from(h),
+            layers: 1,
+            levels: 1,
+            samples: 1,
+            usage,
+            storage: 2,
+            ..Default::default()
+        })
+        .expect("thin-line FG texture")
+    };
+    let prev = make(OW, OH, format::mtl::RGBA8_UNORM, 1 | 4);
+    let curr = make(OW, OH, format::mtl::RGBA8_UNORM, 1 | 4);
+    let out = make(OW, OH, format::mtl::RGBA8_UNORM, 1 | 2 | 4);
+    let depth = make(IW, IH, format::mtl::R32_FLOAT, 1);
+    let motion = make(IW, IH, format::mtl::RG16_FLOAT, 1);
+    let c_row = u64::from(OW) * 4;
+    let c_size = c_row * u64::from(OH);
+    let input_row = u64::from(IW) * 4;
+    let input_size = input_row * u64::from(IH);
+    let p_upload = m.new_buffer(c_size as usize).unwrap();
+    let c_upload = m.new_buffer(c_size as usize).unwrap();
+    let d_upload = m.new_buffer(input_size as usize).unwrap();
+    let m_upload = m.new_buffer(input_size as usize).unwrap();
+    let readback = m.new_buffer(c_size as usize).unwrap();
+
+    // The line stays still while a nearer block approaches from the right.
+    // Even at the midpoint the block is clear of the line.
+    for (buf, block_x) in [(&p_upload, LINE_X + 1 + MOVE), (&c_upload, LINE_X + 1)] {
+        // SAFETY: the upload buffer was just allocated with c_size bytes.
+        let pixels = unsafe { std::slice::from_raw_parts_mut(buf.cpu as *mut [u8; 4], (OW * OH) as usize) };
+        for (i, pixel) in pixels.iter_mut().enumerate() {
+            let x = i as u32 % OW / 2;
+            *pixel = if x == LINE_X {
+                [8, 240, 240, 255]
+            } else if (block_x..block_x + 24).contains(&x) {
+                [200, 16, 16, 255]
+            } else {
+                [8, 8, 8, 255]
+            };
+        }
+    }
+    // SAFETY: both upload buffers have four bytes per input pixel.
+    let depths = unsafe { std::slice::from_raw_parts_mut(d_upload.cpu as *mut f32, (IW * IH) as usize) };
+    let vectors = unsafe { std::slice::from_raw_parts_mut(m_upload.cpu as *mut [u16; 2], (IW * IH) as usize) };
+    for (i, (d, mv)) in depths.iter_mut().zip(vectors.iter_mut()).enumerate() {
+        let x = i as u32 % IW;
+        let block = (LINE_X + 1..LINE_X + 25).contains(&x);
+        *d = if block { 0.4 } else if x == LINE_X { 0.08 } else { 0.02 };
+        *mv = [if block { fg_f32_to_f16(MOVE as f32) } else { 0 }, 0];
+    }
+
+    let errors_before = m.errors();
+    for frame in 0..3 {
+        let mut s = Stream::default();
+        if frame == 0 {
+            s.upload(p_upload.handle, 0, c_row, c_size, prev.handle, 0, 0, [0; 3], [OW, OH, 1]);
+            s.upload(c_upload.handle, 0, c_row, c_size, curr.handle, 0, 0, [0; 3], [OW, OH, 1]);
+            s.upload(d_upload.handle, 0, input_row, input_size, depth.handle, 0, 0, [0; 3], [IW, IH, 1]);
+            s.upload(m_upload.handle, 0, input_row, input_size, motion.handle, 0, 0, [0; 3], [IW, IH, 1]);
+            s.barrier();
+        }
+        s.metalfx_interpolate(&MetalfxInterpolate {
+            color: curr.handle,
+            prev_color: prev.handle,
+            depth: depth.handle,
+            motion: motion.handle,
+            ui: 0,
+            output: out.handle,
+            motion_scale: [1.0, 1.0],
+            jitter: [0.0, 0.0],
+            delta_time: 1.0 / 30.0,
+            near_plane: 0.1,
+            far_plane: 1000.0,
+            fov_deg: 60.0,
+            aspect_ratio: OW as f32 / OH as f32,
+            reset_history: frame == 0,
+            depth_reversed: true,
+            ui_composited: false,
+        });
+        if frame == 2 {
+            s.download(out.handle, 0, 0, [0; 3], [OW, OH, 1], readback.handle, 0, c_row, c_size);
+        }
+        let serial = m.submit(&mut s).unwrap();
+        assert!(m.wait(serial, Duration::from_secs(10)) >= serial);
+    }
+    assert_eq!(m.errors(), errors_before);
+
+    // SAFETY: the download has completed.
+    let pixels = unsafe { std::slice::from_raw_parts(readback.cpu as *const [u8; 4], (OW * OH) as usize) };
+    let middle_rows = 32..OH - 32;
+    let retained = middle_rows.clone().filter(|y| {
+        let line = (y * OW + LINE_X * 2) as usize;
+        pixels[line..line + 2].iter().any(|pixel| pixel[1] > 170)
+    }).count();
+    assert_eq!(retained, middle_rows.len(), "stationary line was pulled toward the nearer moving block");
+
+    for h in [prev.handle, curr.handle, out.handle, depth.handle, motion.handle,
+        p_upload.handle, c_upload.handle, d_upload.handle, m_upload.handle, readback.handle] {
+        m.release(h);
+    }
+}
+
 fn held_segment(waits: Vec<crate::hold::ValueWait>, done: u64, value: u64) -> std::sync::Arc<crate::list::metal::Segment> {
     let mut segment = crate::list::metal::Segment::default();
     segment.waits = waits;
