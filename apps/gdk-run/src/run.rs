@@ -292,11 +292,20 @@ pub fn run(
     }
     let exe_name = exe.file_name().unwrap_or_default().to_string_lossy();
     show(&exe_name, image.bind_imports(&with_hooks, policy)?);
+    crate::title_hooks::install(
+        &hash,
+        image.base(),
+        image.info().size_of_image as usize,
+        matches!(console, Console::SeriesS),
+        execute,
+    );
     if !execute {
         println!("not executing (pass --execute to start the title)");
         return Ok(0);
     }
     gdk_loader::report_crashes();
+    gdk_loader::on_fatal_exit(gdk_gpu::shutdown);
+    install_console_ctrl_shutdown();
     gdk_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     gdk_hle::runtime::use_console_timers();
     #[cfg(feature = "diagnostics")]
@@ -322,11 +331,31 @@ pub fn run(
     }
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { Arc::new(image).spawn_main(dlls)? };
-    let code = main
-        .join()
-        .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
+    let joined = main.join();
+    gdk_gpu::shutdown();
+    let code = joined.map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
     println!("title exited with {code}");
     Ok(code)
+}
+
+#[cfg(windows)]
+fn install_console_ctrl_shutdown() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetConsoleCtrlHandler(
+            handler: Option<unsafe extern "system" fn(u32) -> i32>,
+            add: i32,
+        ) -> i32;
+    }
+    unsafe extern "system" fn on_ctrl(_ctrl_type: u32) -> i32 {
+        gdk_gpu::shutdown();
+        0
+    }
+    // SAFETY: registers a process-wide console control handler that runs
+    // idempotent GPU teardown and returns FALSE (0) to let default exit proceed.
+    unsafe {
+        let _ = SetConsoleCtrlHandler(Some(on_ctrl), 1);
+    }
 }
 
 /// The debugging aids (README): scheduled stack dumps, watched values and

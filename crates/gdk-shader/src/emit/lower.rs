@@ -37,6 +37,7 @@ pub(crate) mod lds_order;
 pub(crate) mod lds_rounds;
 mod mac;
 mod mask_skip;
+mod mem_cache;
 mod mesh;
 mod paired;
 mod quad_swap;
@@ -58,7 +59,9 @@ pub(crate) use mac::take_uav_size_queries;
 pub(crate) use quad_swap::{QuadForm, quad_form, swizzle_pattern};
 pub(crate) use code_table::take_code_table_loads;
 pub(crate) use uav_order::take_halves_order;
-use barriers::{in_step, split_wave_barriers, split_wave_barriers_in};
+#[cfg(test)]
+use barriers::split_wave_barriers;
+use barriers::{in_step_with, split_wave_barriers_in, split_wave_barriers_with};
 use mesh::prune_signature;
 
 type Why = &'static str;
@@ -103,6 +106,9 @@ pub(crate) struct Lowered {
     pub memory: bool,
     /// Writes there (the written-pages bitmap).
     pub memory_writes: bool,
+    /// True when the shader actually writes to title memory (not merely
+    /// recording read-miss bits in the host `u0` bitmap).
+    pub writes_title_memory: bool,
     /// Reads buffer views' addresses or texture views' sizes from
     /// descriptors (the view addresses).
     pub view_addresses: bool,
@@ -119,6 +125,8 @@ pub(crate) struct Lowered {
     /// Mac (prep115): the read marks left to the host
     /// (`HostShader::host_reads`).
     pub host_reads: Vec<Vec<u32>>,
+    /// Mac: optional direct MSL 3.2 compute shader source + threadgroup size.
+    pub msl: Option<(String, [u32; 3])>,
     pub user_data: Vec<UserData>,
     pub samplers: Vec<[u32; 4]>,
     /// Heap handles made with a non-uniform index.
@@ -290,6 +298,18 @@ fn note_local_read(read: LocalRead) {
             v.push(read);
         }
     });
+}
+
+pub(crate) fn together_blocks(
+    p: &Program,
+    st: &Structured,
+    io: &crate::io::Io,
+    res: &Resources,
+    whole_wave: bool,
+    lockstep_branches: &[bool],
+) -> (Vec<bool>, Vec<bool>) {
+    let t = together::blocks_with_lockstep_parts(p, st, io, res, whole_wave, lockstep_branches);
+    (t.blocks, t.looped)
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -517,8 +537,12 @@ struct Lower<'a> {
     rpo: Vec<usize>,
     /// DXIL block each IR block ends in (guarded stores split blocks).
     tail: Vec<Option<usize>>,
-    /// The program writes UAVs: barriers fence them too.
-    writes_uavs: bool,
+    /// The program writes buffer/texture UAVs.
+    writes_buf_uavs: bool,
+    writes_tex_uavs: bool,
+    uav_barriers: Set<(usize, usize)>,
+    /// True when any `memory(..., write=true, ...)` writes to title memory.
+    writes_title_memory: bool,
     /// The program synchronizes across threadgroups through device memory
     /// (globally coherent loads/stores, cache invalidations, or standalone
     /// `s_waitcnt_vscnt 0` with buffer/global atomics): UAV accesses use
@@ -618,6 +642,8 @@ struct Lower<'a> {
     memory_null: Option<V>,
     /// Reads that cross a page (`pages`).
     pages: pages::Pages,
+    /// Dominating page-table lookup cache (`mem_cache`).
+    mem_cache: mem_cache::MemCache,
     /// Loop headers' iteration counters (see [`LOOP_LIMIT`]): the phi by
     /// IR block, and its incoming (value, DXIL block) pairs.
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
@@ -938,12 +964,15 @@ impl<'a> Lower<'a> {
             }
         }
         let insts = || p.blocks.iter().flat_map(|b| &b.insts);
-        let mut writes_uavs = insts().any(|i| {
-            matches!(
-                i.fields,
-                Fields::Image { .. } | Fields::Buffer { .. } | Fields::Flat { .. }
-            ) && (i.name().contains("store") || i.name().contains("atomic"))
+        let writes_buf_uavs = insts().any(|i| {
+            matches!(i.fields, Fields::Buffer { .. } | Fields::Flat { .. })
+                && (i.name().contains("store") || i.name().contains("atomic"))
         });
+        let writes_tex_uavs = insts().any(|i| {
+            matches!(i.fields, Fields::Image { .. })
+                && (i.name().contains("store") || i.name().contains("atomic"))
+        });
+        let mut writes_uavs = writes_buf_uavs || writes_tex_uavs;
         let device_sync = {
             let has_glc_mem = insts().any(|i| {
                 let n = i.name();
@@ -1034,7 +1063,9 @@ impl<'a> Lower<'a> {
                                         computed_alike
                                             .get_or_insert_with(|| {
                                                 kept.alike
-                                                    .get_or_init(|| halves::lane_uniform(x))
+                                                    .get_or_init(|| {
+                                                        halves::lane_uniform_with(x, lockstep)
+                                                    })
                                                     .clone()
                                             })
                                             .contains(&val)
@@ -1049,7 +1080,7 @@ impl<'a> Lower<'a> {
                 // shortcut: a read in divergent code of what divergent code
                 // wrote gets no barrier (none could be placed there); the
                 // program then runs as before.
-                if let Some(b) = split_wave_barriers(p, x.st) {
+                if let Some(b) = split_wave_barriers_with(p, x.st, lockstep) {
                     split_barriers = b;
                     synced = true;
                 }
@@ -1064,7 +1095,7 @@ impl<'a> Lower<'a> {
                 }
             }
             // Mac: across loop rounds, past lanes that leave (`lds_rounds`).
-            if !synced && let Some(b) = lds_rounds::wanted(x, group, s.lds_dwords) {
+            if !synced && let Some(b) = lds_rounds::wanted_with(x, group, s.lds_dwords, lockstep) {
                 (split_barriers, synced, unordered) = (b, true, None);
             }
             if let Some(plan) = lockstep {
@@ -1097,7 +1128,14 @@ impl<'a> Lower<'a> {
                     .then(|| {
                         kept.uav_order
                             .get_or_init(|| {
-                                uav_order::analyze(p, x.st, x.native, x.res, &split_barriers)
+                                uav_order::analyze_with(
+                                    p,
+                                    x.st,
+                                    x.native,
+                                    x.res,
+                                    &split_barriers,
+                                    lockstep,
+                                )
                             })
                             .clone()
                     })
@@ -1222,7 +1260,10 @@ impl<'a> Lower<'a> {
             exported: vec![false; p.blocks.len()],
             rpo: vec![usize::MAX; p.blocks.len()],
             tail: vec![None; p.blocks.len()],
-            writes_uavs,
+            writes_buf_uavs,
+            writes_tex_uavs,
+            uav_barriers: barriers::uav_fence_sites(p, writes_uavs, device_sync),
+            writes_title_memory: false,
             device_sync,
             heap: [false; 2],
             heap_domains: 0,
@@ -1239,7 +1280,9 @@ impl<'a> Lower<'a> {
             relabelled: None,
             exchange: Default::default(),
             step: if halves {
-                kept.step.get_or_init(|| in_step(p, x.st)).clone()
+                kept.step
+                    .get_or_init(|| in_step_with(p, x.st, lockstep))
+                    .clone()
             } else {
                 Vec::new()
             },
@@ -1247,7 +1290,9 @@ impl<'a> Lower<'a> {
             level: 0,
             alike: if halves {
                 computed_alike.unwrap_or_else(|| {
-                    kept.alike.get_or_init(|| halves::lane_uniform(x)).clone()
+                    kept.alike
+                        .get_or_init(|| halves::lane_uniform_with(x, lockstep))
+                        .clone()
                 })
             } else {
                 HashSet::new()
@@ -1276,6 +1321,7 @@ impl<'a> Lower<'a> {
             code_table: None,
             memory_null: None,
             pages: Default::default(),
+            mem_cache: Default::default(),
             counters: HashMap::new(),
             abort: None,
             round16: round16(p),
@@ -1420,7 +1466,12 @@ impl<'a> Lower<'a> {
         };
         // Mac (`Mac::wide_loads`): the dwords of the load four a call.
         if let (None, Some(h), true) = (sub, h, n > 1 && self.x.mac.wide_loads) {
-            for (k, x) in self.wide_dwords(h, off, n).into_iter().enumerate() {
+            let dwords = if a.param == MEMORY {
+                self.wide_memory_dwords(h, off, n)
+            } else {
+                self.wide_dwords(h, off, n)
+            };
+            for (k, x) in dwords.into_iter().enumerate() {
                 self.write(inst, Reg::V(reg + k as u8), x, guard);
             }
             return Ok(());
@@ -1928,6 +1979,13 @@ impl<'a> Lower<'a> {
         for (n, &b) in order.iter().enumerate() {
             self.rpo[b] = n;
         }
+        self.mem_cache.init_dominators(&p.blocks, &self.rpo, &order);
+        self.mem_cache.init_coalesce(
+            &p.blocks,
+            &self.rpo,
+            &order,
+            self.x.mac.coalesce_read_misses && !self.paired && self.root_memory,
+        );
         for (n, &b) in order.iter().enumerate() {
             self.block[b] = Some(if n == 0 {
                 self.s.entry
@@ -1976,8 +2034,58 @@ impl<'a> Lower<'a> {
                 .filter(|&q| self.block[q].is_some())
                 .collect();
             self.exported[b] = !preds.is_empty() && preds.iter().all(|&q| self.exported_out(q));
+            self.mem_cache_enter_block(b, &preds);
+            // In paired wave64 mode, wave-uniform SGPR/SCC PHIs (not carrying
+            // per-lane masks or waterfall values) are identical for console
+            // lanes `n` and `n + 32`. Sharing one SSA PHI between both halves
+            // halves loop PHI register pressure and lets `paired_inst` keep
+            // `same_reads == true` for scalar and uniform VALU/load chains
+            // inside loops and after branch merges.
+            let share_uniform_phi = |l: &Self, phi: &crate::ir::Phi| -> bool {
+                l.paired
+                    && l.waterfall_reads.is_empty()
+                    && !l.bad.contains_key(&phi.value)
+                    && (matches!(
+                        phi.reg,
+                        Reg::S(c) if c != EXEC && c != EXEC + 1 && c != VCC && c != VCC + 1
+                    ) || phi.reg == Reg::Scc)
+                    && !l.x.st.masks.contains_key(&phi.value)
+                    && !l.x.st.highs.contains_key(&phi.value)
+                    && !l.x.st.other.contains_key(&phi.value)
+                    && phi.args.iter().all(|a| {
+                        !l.x.st.masks.contains_key(a)
+                            && !l.x.st.highs.contains_key(a)
+                            && !l.x.st.other.contains_key(a)
+                    })
+            };
+            let shared_flags: Vec<bool> = p.blocks[b]
+                .phis
+                .iter()
+                .map(|phi| share_uniform_phi(&self, phi))
+                .collect();
+            for (i, phi) in p.blocks[b].phis.iter().enumerate() {
+                if !shared_flags[i] {
+                    continue;
+                }
+                let val = if phi.reg == Reg::Scc {
+                    let v = self.s.m.phi(self.cur, self.s.t.i1);
+                    self.data_phis.push((v, b, i));
+                    Val::Bit(v)
+                } else {
+                    let v = self.s.m.phi(self.cur, self.s.t.i32);
+                    self.data_phis.push((v, b, i));
+                    Val::I32(v)
+                };
+                self.vals.insert(phi.value, val);
+                if let Some(t) = self.twin.as_deref_mut() {
+                    t.vals.insert(phi.value, val);
+                }
+            }
             self.each_lane(|l| {
                 for (i, phi) in p.blocks[b].phis.iter().enumerate() {
+                    if shared_flags[i] {
+                        continue;
+                    }
                     let val = match phi.reg {
                         Reg::S(c) if c == EXEC || c == EXEC + 1 => Val::Missing("a lane mask"),
                         _ if l.bad.contains_key(&phi.value) => Val::Missing(l.bad[&phi.value]),
@@ -2036,11 +2144,17 @@ impl<'a> Lower<'a> {
             if self.split_barriers.contains(&(b, p.blocks[b].insts.len())) {
                 self.tgsm_barrier(self.cur);
             }
+            if self.paired && self.lds_last == Some(true) {
+                self.lds_fence();
+            }
+            self.lds_last = None;
             self.mask_ok = self.mask_data == MaskData::Console;
             self.tail[b] = Some(self.cur);
+            self.mem_cache_leave_block(b);
             self.level = self.cur;
             self.exit(b)?;
         }
+        self.finish_coalesced_read_misses();
         self.each_lane(|l| l.fill_phis())?;
         self.early_depth_flag();
         let user_data = self.user_reads.values().copied().collect();
@@ -2089,9 +2203,21 @@ impl<'a> Lower<'a> {
             let masks = m.int_call_args(name, 4).into_iter().map(|x| x.map(|x| x as u32));
             offsets.into_iter().zip(masks).collect()
         };
+        let heap_writes_buf =
+            (self.heap_domains & 4) != 0 || (self.heap[1] && self.heap_domains == 0);
+        let heap_writes_tex =
+            (self.heap_domains & 8) != 0 || (self.heap[1] && self.heap_domains == 0);
         self.s.m.read_only_buffers =
-            !self.writes_uavs && self.s.memory_dirty.is_none() && !self.heap[1];
-        Ok(Lowered {
+            !self.writes_buf_uavs && !self.writes_title_memory && !heap_writes_buf;
+        self.s.m.read_only_textures = !self.writes_tex_uavs && !heap_writes_tex;
+        if !self.device_sync && !self.writes_title_memory && self.uav_barriers.is_empty() {
+            for &(_, h) in &self.s.root_srvs {
+                if !self.s.m.immutable_handles.contains(&h) {
+                    self.s.m.immutable_handles.push(h);
+                }
+            }
+        }
+        let mut lowered = Lowered {
             cmp_samplers,
             root_cbvs,
             root_srvs,
@@ -2099,6 +2225,7 @@ impl<'a> Lower<'a> {
             root_srv_bytes,
             memory,
             memory_writes,
+            writes_title_memory: self.writes_title_memory,
             view_addresses,
             heap: self.heap[0],
             heap_writes: self.heap[1],
@@ -2181,16 +2308,19 @@ impl<'a> Lower<'a> {
             guarded_half_decodes: self.s.m.guarded_call_count("dx.op.legacyF16ToF32"),
             #[cfg(test)]
             raw_load_args,
-            dxil: {
-                if let Some(keep) = self.keep {
-                    mesh::renumber_rows(&mut self.s.inputs, keep);
-                    mesh::renumber_rows(&mut self.s.outputs, keep);
-                }
-                self.s.finish()
-            },
+            dxil: Vec::new(),
+            msl: None,
             user_data,
             samplers: self.samplers,
-        })
+        };
+        if let Some(keep) = self.keep {
+            mesh::renumber_rows(&mut self.s.inputs, keep);
+            mesh::renumber_rows(&mut self.s.outputs, keep);
+        }
+        let (dxil, msl) = self.s.finish_with_msl();
+        lowered.dxil = dxil;
+        lowered.msl = msl;
+        Ok(lowered)
     }
 
     fn exported_out(&self, b: usize) -> bool {
@@ -2986,17 +3116,20 @@ impl<'a> Lower<'a> {
                 self.as_float(x)
             }
         };
-        let flushed = self.known.flushed.contains(&f);
+        let flushed = self.is_flushed(f);
+        let finite = self.is_finite(f);
+        let bounded = self.is_bounded(f);
+        let mut non_neg = self.is_non_neg(f);
         if v.abs >> k & 1 != 0 {
             f = self.unary(6, f);
+            non_neg = true;
         }
         if v.neg >> k & 1 != 0 {
             let z = self.s.m.f32(0x8000_0000);
             f = self.s.m.bin(self.cur, Bin::Sub, z, f);
+            non_neg = false;
         }
-        if flushed {
-            self.note_flushed(f);
-        }
+        self.note_float_props(f, flushed, finite, bounded, non_neg);
         Ok(f)
     }
 
@@ -3488,24 +3621,15 @@ impl<'a> Lower<'a> {
     }
 
     /// `0 × anything = 0`, as in D3D9. As on RDNA2, a denormal operand counts
-    /// as zero, so the test is on the exponent bits rather than a float
-    /// compare (whose result would depend on the host's denormal mode).
+    /// as zero, so the test is on the exponent bits (or `fcmp oeq` on Apple
+    /// GPUs where denormals compare equal to zero).
     fn legacy_mul(&mut self, a: V, b: V) -> V {
         if let Some(r) = self.legacy_mul_known(a, b) {
             return r;
         }
         let c = self.cur;
         let m = self.s.m.bin(c, Bin::Mul, a, b);
-        let exp = self.s.m.i32(0x7F80_0000);
-        let izero = self.s.m.i32(0);
-        let is_zero = |l: &mut Self, v: V| {
-            let bits = l.as_int(v);
-            let e = l.s.m.bin(c, Bin::And, bits, exp);
-            l.s.m.cmp(c, pred::EQ, e, izero)
-        };
-        let az = is_zero(self, a);
-        let bz = is_zero(self, b);
-        let z = self.s.m.bin(c, Bin::Or, az, bz);
+        let z = self.legacy_zero_cond(a, b);
         let zero = self.s.m.f32(0);
         self.s.m.select(c, z, zero, m)
     }
@@ -3805,36 +3929,16 @@ impl<'a> Lower<'a> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
         };
-        // The host flushes its float arithmetic's denormal results (Apple GPUs).
-        if self.daz(&[]) && self.s.m.arith_of_unknowns(f, self.s.t.f32) {
-            self.note_flushed(f);
-        }
-        let mut f = f;
-        match v.omod {
-            0 => {}
-            k => {
-                // On the flushed result; a zero or denormal product comes out
-                // +0 (measured on RDNA2 with IEEE mode off).
-                let factor = [1.0f32, 2.0, 4.0, 0.5][usize::from(k)];
-                let c = self.cur;
-                let k = self.s.m.f32(factor.to_bits());
-                let r = self.ftz(f);
-                let r = self.s.m.bin(c, Bin::Mul, r, k);
-                let x = self.as_int(r);
-                let (exp, zero) = (self.s.m.i32(0x7F80_0000), self.s.m.i32(0));
-                let e = self.s.m.bin(c, Bin::And, x, exp);
-                let tiny = self.s.m.cmp(c, pred::EQ, e, zero);
-                let x = self.s.m.select(c, tiny, zero, x);
-                f = self.as_float(x);
-                self.note_flushed(f);
-            }
-        }
+        let mut f = self.apply_omod_and_flush(f, v.omod);
         if v.clamp {
             f = self.saturate_known(f);
         }
         let Some(Operand::Vector { reg, .. }) = v.dst else {
             return Err("a float result outside a VGPR");
         };
+        if self.write_f_guarded(inst, reg, f, guard) {
+            return Ok(());
+        }
         let x = self.as_int(f);
         self.write(inst, Reg::V(reg), x, guard);
         if guard.is_none()
@@ -3865,6 +3969,7 @@ impl<'a> Lower<'a> {
     /// lane guard): returns where it started and the join block.
     fn begin_guarded(&mut self, guard: Option<V>) -> Option<(usize, usize)> {
         let g = guard?;
+        self.mem_cache.push_guard();
         let (then, join) = (self.s.m.new_block(), self.s.m.new_block());
         self.s.m.terminate(self.cur, Term::CondBr(g, then, join));
         let head = self.cur;
@@ -3877,9 +3982,11 @@ impl<'a> Lower<'a> {
         let Some((head, join)) = at else {
             return values.iter().map(|v| v.0).collect();
         };
+        let saved_miss = self.mem_cache.pop_guard();
         let then = self.cur;
         self.s.m.terminate(then, Term::Br(join));
         self.cur = join;
+        self.mem_cache_join_guard(head, then, join, saved_miss);
         values
             .iter()
             .map(|&(inside, outside)| {
@@ -4529,8 +4636,8 @@ impl<'a> Lower<'a> {
     /// Thread-group sync with a shared-memory fence, and a UAV fence when
     /// the program writes UAVs (the waits before an s_barrier make those
     /// writes visible on the console).
-    fn group_barrier(&mut self) {
-        let mode = if self.writes_uavs { 1 | 2 | 8 } else { 1 | 8 };
+    fn group_barrier(&mut self, uav_fence: bool) {
+        let mode = if uav_fence { 1 | 2 | 8 } else { 1 | 8 };
         self.barrier_with(self.cur, mode);
     }
 
@@ -4585,7 +4692,7 @@ impl<'a> Lower<'a> {
                     || name.contains("permute"));
         let r = match &inst.fields {
             Fields::Sop { .. } if name == "s_waitcnt_vscnt" => {
-                if self.writes_uavs {
+                if self.uav_barriers.contains(&(b, i)) {
                     self.barrier_with(self.cur, 2);
                 }
                 Ok(())
@@ -4593,7 +4700,7 @@ impl<'a> Lower<'a> {
             Fields::Sop { .. } => self.sop(inst),
             Fields::Sopp { .. } if name == "s_barrier" && self.no_barrier.contains(&b) => Ok(()),
             Fields::Sopp { .. } if name == "s_barrier" => {
-                self.group_barrier();
+                self.group_barrier(self.uav_barriers.contains(&(b, i)));
                 Ok(())
             }
             Fields::Sopp { .. } => Ok(()),
@@ -5607,6 +5714,12 @@ impl<'a> Lower<'a> {
         }
         let coherent = cache.glc || self.device_sync;
         let (h, off) = self.memory(lo, hi, 4 * count, false, coherent, None);
+        if count > 1 && self.x.mac.wide_loads {
+            for (k, x) in self.wide_memory_dwords(h, off, count).into_iter().enumerate() {
+                self.write(inst, Reg::S(code + k as u8), x, None);
+            }
+            return Ok(());
+        }
         for k in 0..count {
             let four = self.s.m.i32(4 * k);
             let at = self.s.m.bin(self.cur, Bin::Add, off, four);
@@ -5614,23 +5727,6 @@ impl<'a> Lower<'a> {
             self.write(inst, Reg::S(code + k as u8), x, None);
         }
         Ok(())
-    }
-
-    /// `(hi:lo) + x` with `x` zero-extended, or sign-extended when
-    /// `negative` says its top bit means it.
-    fn add64(&mut self, lo: V, hi: V, x: V, negative: bool) -> (V, V) {
-        let c = self.cur;
-        let sum = self.s.m.bin(c, Bin::Add, lo, x);
-        let carry = self.s.m.cmp(c, pred::IULT, sum, lo);
-        let carry = self.s.m.cast(c, Cast::ZExt, carry, self.s.t.i32);
-        let hi = self.s.m.bin(c, Bin::Add, hi, carry);
-        let hi = if negative {
-            let all = self.s.m.i32(u32::MAX);
-            self.s.m.bin(c, Bin::Add, hi, all)
-        } else {
-            hi
-        };
-        (sum, hi)
     }
 
     /// The umax reduction ([`Parts::atomic_umax`]): each texel's lanes of
@@ -5872,222 +5968,6 @@ impl<'a> Lower<'a> {
             self.s.m.cmp(c, pred::NE, x, zero)
         });
         Some((int, signed))
-    }
-
-    /// Title memory at a raw GPU address (: the unified-memory
-    /// item). Every access to an address the program computes goes through
-    /// here: scalar and global loads, stores and atomics, the BVH node
-    /// fetch, and in a program that uses title memory its root SRVs and UAVs
-    /// ([`Self::raw_view`]). `(hi:lo)` is the 64-bit address of the access's
-    /// first byte (`hi` holds bits 32-47), `bytes` its size, `write` whether
-    /// it stores or does atomics, `active` the lanes that access (`None`:
-    /// all; the others look up but mark nothing). Returns a raw buffer handle
-    /// (read-write with `write`) and the address's byte offset in it; the
-    /// access's dwords follow at `+ 4k`. Memory no host copy holds is the
-    /// null view: reads give 0, writes are dropped. Contract (`emit` "Title
-    /// memory"): a page table in the root SRV `t0` of
-    /// [`super::shader::MEMORY_SPACE`]; the root UAV `u0` there takes a bit
-    /// per page written and per page or 256 MiB region missed. May end in a
-    /// new block: callers take [`Lower::cur`] afresh.
-    // shortcut: one lookup per access, so its bytes are taken to lie in one
-    // host copy of title memory (any access within a 64 KiB page does);
-    // with `Mac::cross_page_reads` a read's next page is looked up (`pages`).
-    pub(crate) fn memory(
-        &mut self,
-        lo: V,
-        hi: V,
-        bytes: u32,
-        write: bool,
-        coherent: bool,
-        active: Option<V>,
-    ) -> (V, V) {
-        let e = self.memory_entry(lo, hi, write, coherent);
-        let c = self.cur;
-        // Writes always mark (written or missed pages), reads only misses.
-        let marks = match (write, active) {
-            (true, Some(a)) => Some(a),
-            (true, None) => None,
-            (false, Some(a)) => Some(self.s.m.bin(c, Bin::And, e.miss, a)),
-            (false, None) => Some(e.miss),
-        };
-        // A miss marks its page's entry, or with no block its region's
-        // level-1 index (bits 0-4095, block 0's entries, which no copy has).
-        let missed = self.memory_mark_index(e.entry, e.block, e.l1);
-        let first = self.s.m.select(c, e.miss, missed, e.entry);
-        let bitmap = self.s.memory_dirty_handle();
-        if write {
-            self.mark_memory_bit_if_clear(bitmap, first, marks);
-        } else {
-            let at = self.begin_guarded(marks);
-            self.mark_memory_bit(bitmap, first);
-            self.end_guarded(at, &[]);
-        }
-        if write && bytes > 1 {
-            // A multi-byte write crossing a 64 KiB boundary can enter another
-            // 256 MiB region or cross 4 GiB, so look up its last byte in the
-            // page table rather than offsetting `e.entry`.
-            let c = self.cur;
-            let k = |l: &mut Self, x: u32| l.s.m.i32(x);
-            let (last, k16, mask) = (k(self, bytes - 1), k(self, 16), k(self, 0xFFFF));
-            let (end_lo, end_hi) = self.add64(lo, hi, last, false);
-            let end_hi = self.s.m.bin(c, Bin::And, end_hi, mask);
-            let a = self.s.m.bin(c, Bin::LShr, lo, k16);
-            let b = self.s.m.bin(c, Bin::LShr, end_lo, k16);
-            let crossed = self.s.m.cmp(c, pred::NE, a, b);
-            let t = self.s.m.bool(true);
-            let not_miss = self.s.m.bin(c, Bin::Xor, e.miss, t);
-            let mut cross = self.s.m.bin(c, Bin::And, not_miss, crossed);
-            if let Some(a) = active {
-                cross = self.s.m.bin(c, Bin::And, cross, a);
-            }
-            let at = self.begin_guarded(Some(cross));
-            let (entry2, block2, l1_2) = self.memory_page(end_lo, end_hi);
-            let second = self.memory_mark_index(entry2, block2, l1_2);
-            self.mark_memory_bit(bitmap, second);
-            self.end_guarded(at, &[]);
-        }
-        if !write && bytes > 4 && self.x.mac.cross_page_reads && !self.pages.one_page {
-            self.page_tail(lo, hi, bytes, e.handle, e.offset, active);
-        }
-        (e.handle, e.offset)
-    }
-
-    /// Bitmap bit for a page-table lookup: `l1` in block 0 when the 256 MiB
-    /// region has no block, otherwise `entry`.
-    fn memory_mark_index(&mut self, entry: V, block: V, l1: V) -> V {
-        let c = self.cur;
-        let zero = self.s.m.i32(0);
-        let empty = self.s.m.cmp(c, pred::EQ, block, zero);
-        self.s.m.select(c, empty, l1, entry)
-    }
-
-    /// Sets bit `n` in the title-memory dirty bitmap `bitmap`.
-    fn mark_memory_bit(&mut self, bitmap: V, n: V) {
-        let c = self.cur;
-        let k2 = self.s.m.i32(2);
-        let iu = self.s.m.undef(self.s.t.i32);
-        let (word, bit) = self.memory_bit(n);
-        // Operation 2 is OR.
-        self.atomic_bin_op(c, &[bitmap, k2, word, iu, iu, bit]);
-    }
-
-    /// Sets bit `n` in `bitmap` in the lanes `guard` lets through (`None`:
-    /// all), with an atomic only where a load finds it clear: most stores
-    /// find their page marked. A lane that reads a stale 0 only ORs again.
-    fn mark_memory_bit_if_clear(&mut self, bitmap: V, n: V, guard: Option<V>) {
-        let c = self.cur;
-        let (k2, zero) = (self.s.m.i32(2), self.s.m.i32(0));
-        let (word, bit) = self.memory_bit(n);
-        // Read in every lane: out of the bitmap reads 0, an index the
-        // atomic then drops.
-        let old = self.raw_dword(bitmap, word);
-        let set = self.s.m.bin(c, Bin::And, old, bit);
-        let mut clear = self.s.m.cmp(c, pred::EQ, set, zero);
-        if let Some(g) = guard {
-            clear = self.s.m.bin(c, Bin::And, clear, g);
-        }
-        let at = self.begin_guarded(Some(clear));
-        let iu = self.s.m.undef(self.s.t.i32);
-        self.atomic_bin_op(self.cur, &[bitmap, k2, word, iu, iu, bit]);
-        self.end_guarded(at, &[]);
-    }
-
-    /// The byte offset of the bitmap dword holding bit `n`, and the bit's
-    /// mask in it.
-    fn memory_bit(&mut self, n: V) -> (V, V) {
-        let c = self.cur;
-        let k = |l: &mut Self, x: u32| l.s.m.i32(x);
-        let (k5, k31, k2, one) = (k(self, 5), k(self, 31), k(self, 2), k(self, 1));
-        let word = self.s.m.bin(c, Bin::LShr, n, k5);
-        let word = self.s.m.bin(c, Bin::Shl, word, k2);
-        let bit = self.s.m.bin(c, Bin::And, n, k31);
-        (word, self.s.m.bin(c, Bin::Shl, one, bit))
-    }
-
-    /// The level-2 page-table index, block, and level-1 index of title
-    /// address `(hi:lo)` (`block == 0` when the 256 MiB region has no block).
-    fn memory_page(&mut self, lo: V, hi: V) -> (V, V, V) {
-        let c = self.cur;
-        let map = self.s.memory_handle();
-        let k = |l: &mut Self, x: u32| l.s.m.i32(x);
-        // Level 1: (hi:lo) >> 28, 4096 entries for 40-bit addresses.
-        let (k4, k28, k256) = (k(self, 4), k(self, 28), k(self, 256));
-        let top = self.s.m.bin(c, Bin::Shl, hi, k4);
-        let low = self.s.m.bin(c, Bin::LShr, lo, k28);
-        let l1 = self.s.m.bin(c, Bin::Or, top, low);
-        let inside = self.s.m.cmp(c, pred::IULT, hi, k256);
-        let zero = k(self, 0);
-        let l1 = self.s.m.select(c, inside, l1, zero);
-        let two = k(self, 2);
-        let at = self.s.m.bin(c, Bin::Shl, l1, two);
-        let block = self.raw_dword(map, at);
-        let block = self.s.m.select(c, inside, block, zero);
-        // Level 2: block b holds 4096 entries of two dwords after level 1.
-        let (k16, k12, mask) = (k(self, 16), k(self, 12), k(self, 0xFFF));
-        let page = self.s.m.bin(c, Bin::LShr, lo, k16);
-        let page = self.s.m.bin(c, Bin::And, page, mask);
-        let entry = self.s.m.bin(c, Bin::Shl, block, k12);
-        let entry = self.s.m.bin(c, Bin::Or, entry, page);
-        (entry, block, l1)
-    }
-
-    /// [`Self::memory`]'s lookup in the page table.
-    fn memory_entry(&mut self, lo: V, hi: V, write: bool, coherent: bool) -> MemoryEntry {
-        let (entry, block, l1) = self.memory_page(lo, hi);
-        let c = self.cur;
-        let map = self.s.memory_handle();
-        let k = |l: &mut Self, x: u32| l.s.m.i32(x);
-        let (k3, first) = (k(self, 3), k(self, 4096 * 4));
-        let at = self.s.m.bin(c, Bin::Shl, entry, k3);
-        let at = self.s.m.bin(c, Bin::Add, at, first);
-        // The entry's two dwords in one load: view, then start.
-        let (u, mask, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i8(3), k(self, 4));
-        let r = self.raw_buffer_load(c, &[map, at, u, mask, al]);
-        let [view, start] = [0, 1].map(|j| {
-            let x = self.s.m.extract(c, r, j);
-            self.as_int(x)
-        });
-        let null = self.memory_null();
-        let miss = self.s.m.cmp(c, pred::EQ, view, null);
-        // Views come in pairs: the raw SRV, then the raw UAV of one copy.
-        // Globally coherent reads also use the UAV with `IsGloballyCoherent`
-        // (`0x4000`) so they bypass non-coherent per-core read caches.
-        let (view, props) = if write || coherent {
-            let one = k(self, 1);
-            let coh = if coherent { 0x4000 } else { 0 };
-            (self.s.m.bin(c, Bin::Add, view, one), (11 | 0x1000 | coh, 0))
-        } else {
-            (view, (11, 0))
-        };
-        let handle = self.s.heap_handle(c, view, false, true, props);
-        // Pages written here are marked in the page table's bitmap.
-        self.s.view_index.remove(&handle);
-        MemoryEntry {
-            handle,
-            offset: self.s.m.bin(c, Bin::Sub, lo, start),
-            entry,
-            block,
-            l1,
-            miss,
-        }
-    }
-
-    /// Block 0's first entry in the page table, the null pair's view: no
-    /// copy holds a page whose entry names it. The same for every access,
-    /// so read once, in the entry block.
-    fn memory_null(&mut self) -> V {
-        if let Some(null) = self.memory_null {
-            return null;
-        }
-        let map = self.s.memory_handle();
-        let b = self.s.entry;
-        let u = self.s.m.undef(self.s.t.i32);
-        let (mask, al, first) = (self.s.m.i8(1), self.s.m.i32(4), self.s.m.i32(4096 * 4));
-        let r = self.raw_buffer_load(b, &[map, first, u, mask, al]);
-        let x = self.s.m.extract(b, r, 0);
-        let null = self.s.m.cast(b, Cast::Bitcast, x, self.s.t.i32);
-        self.memory_null = Some(null);
-        null
     }
 
     /// A descriptor load from a table or heap whose dwords the program only
@@ -7439,15 +7319,31 @@ impl<'a> Lower<'a> {
                     "v_subrev_f32" => self.s.m.bin(c, Bin::Sub, bb, a),
                     "v_mul_f32" => self.s.m.bin(c, Bin::Mul, a, bb),
                     "v_mul_legacy_f32" => self.legacy_mul(a, bb),
-                    "v_max_f32" => self.max_min(true, a, bb),
-                    _ => self.max_min(false, a, bb),
+                    "v_max_f32" => self.max_min_for(inst, true, a, bb),
+                    _ => self.max_min_for(inst, false, a, bb),
                 };
+                if matches!(name, "v_max_f32" | "v_min_f32") {
+                    if self.is_bounded(a) && self.is_bounded(bb) {
+                        self.known.bounded.insert(r);
+                        self.known.finite.insert(r);
+                    } else if self.is_finite(a) && self.is_finite(bb) {
+                        self.known.finite.insert(r);
+                    }
+                    if self.is_non_neg(a) && self.is_non_neg(bb) {
+                        self.known.non_neg.insert(r);
+                    }
+                } else if self.is_bounded(a) && self.is_bounded(bb) {
+                    self.known.finite.insert(r);
+                }
                 float(self, r)
             }
             "v_fma_f32" | "v_fmaak_f32" | "v_fmamk_f32" => {
                 // shortcut: DXIL has no fused f32 multiply-add; FMad lets the driver fuse.
                 let (a, bb, cc) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
                 let r = self.fmad(a, bb, cc);
+                if self.is_bounded(a) && self.is_bounded(bb) && self.is_bounded(cc) {
+                    self.known.finite.insert(r);
+                }
                 float(self, r)
             }
             "v_fmac_f32" | "v_mac_f32" | "v_mac_legacy_f32" => {
@@ -7475,6 +7371,9 @@ impl<'a> Lower<'a> {
                         self.s.m.bin(c, Bin::Add, m, acc)
                     }
                 };
+                if self.is_bounded(a) && self.is_bounded(bb) && self.is_bounded(acc) {
+                    self.known.finite.insert(r);
+                }
                 float(self, r)
             }
             "v_mad_f32" | "v_madak_f32" | "v_madmk_f32" | "v_mad_legacy_f32" => {
@@ -7487,21 +7386,23 @@ impl<'a> Lower<'a> {
                     self.s.m.bin(c, Bin::Mul, a, bb)
                 };
                 let r = self.s.m.bin(c, Bin::Add, m, cc);
+                if self.is_bounded(a) && self.is_bounded(bb) && self.is_bounded(cc) {
+                    self.known.finite.insert(r);
+                }
                 float(self, r)
             }
             "v_max3_f32" | "v_min3_f32" | "v_med3_f32" => {
                 let (a, bb, cc) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
-                let r = match name {
-                    "v_max3_f32" => {
-                        let t = self.max_min(true, a, bb);
-                        self.max_min(true, t, cc)
-                    }
-                    "v_min3_f32" => {
-                        let t = self.max_min(false, a, bb);
-                        self.max_min(false, t, cc)
-                    }
-                    _ => self.med3(a, bb, cc),
-                };
+                let r = self.max_min3_for(inst, name, a, bb, cc);
+                if self.is_bounded(a) && self.is_bounded(bb) && self.is_bounded(cc) {
+                    self.known.bounded.insert(r);
+                    self.known.finite.insert(r);
+                } else if self.is_finite(a) && self.is_finite(bb) && self.is_finite(cc) {
+                    self.known.finite.insert(r);
+                }
+                if self.is_non_neg(a) && self.is_non_neg(bb) && self.is_non_neg(cc) {
+                    self.known.non_neg.insert(r);
+                }
                 float(self, r)
             }
             "v_rcp_f32" | "v_rcp_iflag_f32" => {
@@ -8156,13 +8057,20 @@ impl<'a> Lower<'a> {
         };
         let h = self.half_src(inst, k)?;
         let mut f = self.f16_to_f32(self.cur, h);
+        let flushed = self.is_flushed(f);
+        let finite = self.is_finite(f);
+        let bounded = self.is_bounded(f);
+        let mut non_neg = self.is_non_neg(f);
         if v.abs >> k & 1 != 0 {
             f = self.unary(6, f);
+            non_neg = true;
         }
         if v.neg >> k & 1 != 0 {
             let z = self.s.m.f32(0x8000_0000);
             f = self.s.m.bin(self.cur, Bin::Sub, z, f);
+            non_neg = false;
         }
+        self.note_float_props(f, flushed, finite, bounded, non_neg);
         Ok(f)
     }
 
@@ -11282,7 +11190,7 @@ impl<'a> Lower<'a> {
                 let (cond, taken, not_taken) =
                     if let Some(&gb) = self.lockstep.and_then(|l| l.branches.get(&b)) {
                         let stay = self
-                            .lockstep_stay(gb)
+                            .lockstep_stay(b, gb)
                             .map_err(|w| unsupported(offset, w))?;
                         (stay, gb.stay, gb.exit)
                     } else {
@@ -11338,6 +11246,7 @@ impl<'a> Lower<'a> {
                     self.s
                         .op(self.cur, "discard", Attr::NoUnwind, self.s.t.void, 82, &[t]);
                 }
+                self.mem_cache_note_ret(self.cur);
                 Term::Ret
             }
             LaneExit::Indirect => return Err(unsupported(offset, "an indirect jump")),
@@ -12010,6 +11919,7 @@ impl<'a> Lower<'a> {
         for (phi, incoming) in std::mem::take(&mut self.counters).into_values() {
             self.s.m.set_phi(phi, incoming);
         }
+        self.fill_miss_phis();
         while let Some((v, b, i)) = self.pending_masks.pop() {
             let phi = &p.blocks[b].phis[i];
             let offset = p.blocks[b].offset;

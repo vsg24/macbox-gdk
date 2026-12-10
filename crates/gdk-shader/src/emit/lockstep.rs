@@ -252,7 +252,7 @@ pub(super) fn exact(input: &EmitInput<'_>, options: Options) -> Option<HostShade
     // Structure the walked program treating every lockstep branch's edges as
     // carrying no per-lane narrowing, then verify `idle` and `one_console_wave`.
     let st = structure::structure_lockstep(&q, &lockstep_branch_flags).ok()?;
-    if !walk::idle(&q, &st, &skips, true) {
+    if !walk::idle(&q, &st, input.p, input.st, &skips, true) {
         return None;
     }
     for &s in &outer {
@@ -671,6 +671,16 @@ fn one_wave_exact(
     emit_form_with(&form, strict, None, Some(&plan)).ok()
 }
 
+fn paired_max_vgprs() -> u16 {
+    static MAX: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        std::env::var("MACBOX_PAIRED_MAX_VGPRS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(0)
+    })
+}
+
 /// Whole-program paired wave64 lowering for a multi-wave64 compute shader
 /// (`threads > 64`, `threads % 64 == 0`).
 ///
@@ -685,6 +695,13 @@ fn paired_exact(
     options: Options,
     threads: u32,
 ) -> Option<HostShader> {
+    // Pairing two console lanes per SIMD32 thread doubles live VGPR pressure.
+    // An explicit MACBOX_PAIRED_MAX_VGPRS limit allows high-pressure shaders
+    // to fall back to half-local lowering.
+    let max_vgprs = paired_max_vgprs();
+    if max_vgprs > 0 && options.halves_local && input.native.vgprs > max_vgprs {
+        return None;
+    }
     let mut padded;
     let p = if !threads.is_multiple_of(64) && !input.p.thread_counts {
         padded = input.p.clone();

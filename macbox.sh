@@ -20,8 +20,9 @@ Usage:
   ./macbox.sh --help
 
 Presets (--preset <name>, auto-selected from Mac RAM if omitted; explicit flags always override):
-  low-ram     <=16 GiB Mac:  Series S, 1280x720, no retina, max tex 128, FG off
+  low-ram     <=18 GiB Mac:  Series S, 1280x720, no retina, max tex 128, FG off, tight RAM
   balanced    24 GiB Mac:    Series S, 1280x720, no retina, max tex 256, FG on
+  high        32+ GiB Mac:   Series S, 1600x900, no retina, full textures, FG on
   quality     32+ GiB Mac:   Series X, 1920x1080, no retina, full textures, FG on
   bench       Benchmark:     Series S, 1280x720, no retina, max tex 256, FG off, stats=2, log=info
 
@@ -47,7 +48,7 @@ Memory & Textures:
 
 GPU, Shaders & Streaming:
   --serial-compute <0|direct|pipeline|1>  Compute barrier mode (default: 0)
-  --fast-ir <nan|0|1|2|3>         Metal IR converter fast mode (default: nan)
+  --fast-ir <nobounds|nan|0|1|2|3>        Metal IR converter fast mode (default: nobounds)
   --paired-waves | --no-paired-waves      Toggle paired wave64 compute lowering
   --read-watch | --no-read-watch  Toggle CPU read-watch diagnostics for texback
   --fault-tracking | --no-fault-tracking  Toggle write-fault page tracking
@@ -55,8 +56,10 @@ GPU, Shaders & Streaming:
   --prewarm                       Translate and compile every pipeline the title creates as it
                                   creates it (MACBOX_PREWARM_ALL=1). Run once after a rebuild that
                                   changed the shader translator, with the same flags you play with,
-                                  wait at the title screen until the log says
-                                  'host pipelines all made', then quit and play normally.
+                                  wait at the title screen until 'host pipelines all made'
+                                  stops coming back (it is logged after every batch, the first
+                                  within seconds), then quit and play normally.
+                                  tools/macos/prewarm.sh waits for that on its own.
 
 Paths & Caches:
   --cache-dir <dir>               Shader/pipeline cache dir (default: ~/Library/Caches/macbox-gdk/cache)
@@ -161,12 +164,24 @@ ENV_RETINA=""
 ENV_FG=""
 ENV_HUD=""
 ENV_MAX_TEX_DIM=""
+ENV_SPILL_SHADERS=""
+ENV_LAZY_CPU_WRAPS=""
+ENV_COLD_UNRESIDENT=""
+ENV_RESIDENCY_DETACH=""
+ENV_MLOCK_XMEM=""
+ENV_TIGHT_HEAPS=""
+ENV_TEX_UNUSED_MB=""
+ENV_SPLIT_WRAPS_MB=""
+ENV_PIPELINE_WORKERS=""
 ENV_RT_COMPRESS=""
 ENV_HW_RT=""
 ENV_TEXBACK=""
 ENV_SERIAL_COMPUTE=""
 ENV_FAST_IR=""
 ENV_PAIRED_WAVES=""
+ENV_PAIRED_MAX_VGPRS=""
+ENV_RENDER_SCALE=""
+ENV_SHADER_OVERRIDE_DIR=""
 ENV_READ_WATCH=""
 ENV_FAULT_TRACKING=""
 ENV_DSTORAGE_WORKERS=""
@@ -188,52 +203,90 @@ require_val() {
     [ $# -ge 2 ] || { echo "macbox: option '$1' requires a value" >&2; exit 1; }
 }
 
+preset_val() {
+    eval "_pv_cur=\${$2-}"
+    if [ -n "$_pv_cur" ]; then
+        eval "$1=\"\$_pv_cur\""
+    else
+        eval "$1=\"\$3\""
+    fi
+}
+
 apply_preset() {
     case "$1" in
         low-ram)
             CONSOLE="series-s"
-            ENV_WINDOW="1280x720"
-            ENV_RETINA="0"
-            ENV_RT_COMPRESS="0"
-            ENV_HW_RT="0"
-            ENV_MAX_TEX_DIM="128"
-            ENV_FG="0"
-            ENV_PAIRED_WAVES="0"
+            preset_val ENV_WINDOW MACBOX_WINDOW_MAX "1280x720"
+            preset_val ENV_RETINA MACBOX_METAL_RETINA "0"
+            preset_val ENV_RT_COMPRESS MACBOX_METAL_RT_COMPRESS "1"
+            preset_val ENV_HW_RT MACBOX_METAL_HW_RT "0"
+            preset_val ENV_MAX_TEX_DIM MACBOX_METAL_MAX_TEX_DIM "128"
+            preset_val ENV_FG MACBOX_METALFX_FG "0"
+            preset_val ENV_PAIRED_WAVES MACBOX_PAIRED_WAVES "0"
+            preset_val ENV_RENDER_SCALE MACBOX_RENDER_SCALE "0.75"
+            preset_val ENV_SPILL_SHADERS MACBOX_SPILL_SHADERS "1"
+            preset_val ENV_LAZY_CPU_WRAPS MACBOX_METAL_LAZY_CPU_WRAPS "1"
+            preset_val ENV_COLD_UNRESIDENT MACBOX_COLD_UNRESIDENT "1"
+            preset_val ENV_RESIDENCY_DETACH MACBOX_METAL_RESIDENCY_DETACH "0"
+            preset_val ENV_MLOCK_XMEM MACBOX_MLOCK_XMEM "0"
+            preset_val ENV_TIGHT_HEAPS MACBOX_TIGHT_HEAPS "1"
+            preset_val ENV_TEX_UNUSED_MB MACBOX_TEXTURE_UNUSED_MB "32"
+            preset_val ENV_SPLIT_WRAPS_MB MACBOX_SPLIT_WRAPS_MB "32"
+            preset_val ENV_DSTORAGE_WORKERS MACBOX_DSTORAGE_WORKERS "3"
+            preset_val ENV_PIPELINE_WORKERS MACBOX_PIPELINE_WORKERS "3"
             ;;
         balanced)
             CONSOLE="series-s"
-            ENV_WINDOW="1280x720"
-            ENV_RETINA="0"
-            ENV_RT_COMPRESS="0"
-            ENV_HW_RT="0"
-            ENV_MAX_TEX_DIM="256"
-            ENV_FG="1"
-            ENV_PAIRED_WAVES="0"
+            preset_val ENV_WINDOW MACBOX_WINDOW_MAX "1280x720"
+            preset_val ENV_RETINA MACBOX_METAL_RETINA "0"
+            preset_val ENV_RT_COMPRESS MACBOX_METAL_RT_COMPRESS "1"
+            preset_val ENV_HW_RT MACBOX_METAL_HW_RT "0"
+            preset_val ENV_MAX_TEX_DIM MACBOX_METAL_MAX_TEX_DIM "256"
+            preset_val ENV_FG MACBOX_METALFX_FG "1"
+            preset_val ENV_PAIRED_WAVES MACBOX_PAIRED_WAVES "1"
+            preset_val ENV_PAIRED_MAX_VGPRS MACBOX_PAIRED_MAX_VGPRS "36"
+            preset_val ENV_SPLIT_WRAPS_MB MACBOX_SPLIT_WRAPS_MB "32"
+            preset_val ENV_RENDER_SCALE MACBOX_RENDER_SCALE "0.75"
+            ;;
+        high)
+            # Between balanced and quality: keeps balanced's Series S profile
+            # and FG settings (FG keeps running there) with quality's full
+            # textures and a larger output window.
+            CONSOLE="series-s"
+            preset_val ENV_WINDOW MACBOX_WINDOW_MAX "1600x900"
+            preset_val ENV_RETINA MACBOX_METAL_RETINA "0"
+            preset_val ENV_RT_COMPRESS MACBOX_METAL_RT_COMPRESS "0"
+            preset_val ENV_HW_RT MACBOX_METAL_HW_RT "0"
+            preset_val ENV_MAX_TEX_DIM MACBOX_METAL_MAX_TEX_DIM "0"
+            preset_val ENV_FG MACBOX_METALFX_FG "1"
+            preset_val ENV_PAIRED_WAVES MACBOX_PAIRED_WAVES "1"
+            preset_val ENV_PAIRED_MAX_VGPRS MACBOX_PAIRED_MAX_VGPRS "36"
             ;;
         quality)
             CONSOLE="series-x"
-            ENV_WINDOW="1920x1080"
-            ENV_RETINA="0"
-            ENV_RT_COMPRESS="0"
-            ENV_HW_RT="0"
-            ENV_MAX_TEX_DIM="0"
-            ENV_FG="1"
-            ENV_PAIRED_WAVES="0"
+            preset_val ENV_WINDOW MACBOX_WINDOW_MAX "1920x1080"
+            preset_val ENV_RETINA MACBOX_METAL_RETINA "0"
+            preset_val ENV_RT_COMPRESS MACBOX_METAL_RT_COMPRESS "1"
+            preset_val ENV_HW_RT MACBOX_METAL_HW_RT "0"
+            preset_val ENV_MAX_TEX_DIM MACBOX_METAL_MAX_TEX_DIM "0"
+            preset_val ENV_FG MACBOX_METALFX_FG "1"
+            preset_val ENV_PAIRED_WAVES MACBOX_PAIRED_WAVES "1"
+            preset_val ENV_PAIRED_MAX_VGPRS MACBOX_PAIRED_MAX_VGPRS "64"
             ;;
         bench)
             CONSOLE="series-s"
-            ENV_WINDOW="1280x720"
-            ENV_RETINA="0"
-            ENV_RT_COMPRESS="0"
-            ENV_HW_RT="0"
-            ENV_MAX_TEX_DIM="256"
-            ENV_FG="0"
-            ENV_PAIRED_WAVES="0"
-            ENV_STATS="2"
-            ENV_LOG="info"
+            preset_val ENV_WINDOW MACBOX_WINDOW_MAX "1280x720"
+            preset_val ENV_RETINA MACBOX_METAL_RETINA "0"
+            preset_val ENV_RT_COMPRESS MACBOX_METAL_RT_COMPRESS "1"
+            preset_val ENV_HW_RT MACBOX_METAL_HW_RT "0"
+            preset_val ENV_MAX_TEX_DIM MACBOX_METAL_MAX_TEX_DIM "256"
+            preset_val ENV_FG MACBOX_METALFX_FG "0"
+            preset_val ENV_PAIRED_WAVES MACBOX_PAIRED_WAVES "0"
+            preset_val ENV_STATS MACBOX_METAL_STATS "2"
+            preset_val ENV_LOG MACBOX_LOG "info"
             ;;
         *)
-            echo "macbox: unknown preset '$1' (expected: low-ram, balanced, quality, bench)" >&2
+            echo "macbox: unknown preset '$1' (expected: low-ram, balanced, high, quality, bench)" >&2
             exit 1
             ;;
     esac
@@ -351,6 +404,14 @@ while [ $# -gt 0 ]; do
             ENV_PAIRED_WAVES="1"; shift ;;
         --no-paired-waves)
             ENV_PAIRED_WAVES="0"; shift ;;
+        --render-scale)
+            require_val "$@"; ENV_RENDER_SCALE="$2"; shift 2 ;;
+        --render-scale=*)
+            ENV_RENDER_SCALE="${1#*=}"; shift ;;
+        --shader-dir)
+            require_val "$@"; ENV_SHADER_OVERRIDE_DIR="$2"; shift 2 ;;
+        --shader-dir=*)
+            ENV_SHADER_OVERRIDE_DIR="${1#*=}"; shift ;;
         --read-watch)
             ENV_READ_WATCH="1"; shift ;;
         --no-read-watch)
@@ -452,7 +513,7 @@ if [ "$DRY_RUN" -eq 0 ] && [ -f "$TARGET_EXE" ]; then
 fi
 
 if [ "$AUTO_PRESET" -eq 1 ]; then
-    echo "macbox: detected ${DETECTED_GIB} GiB Mac -> auto preset '$PRESET' (override with --preset low-ram|balanced|quality|bench)"
+    echo "macbox: detected ${DETECTED_GIB} GiB Mac -> auto preset '$PRESET' (override with --preset low-ram|balanced|high|quality|bench)"
 else
     echo "macbox: using preset '$PRESET'"
 fi
@@ -480,12 +541,24 @@ export_if_set MACBOX_FPS_HUD "$ENV_HUD"
 # The Metal bridge reads MACBOX_METAL_FPS_OVERLAY; MACBOX_FPS_HUD alone is not read.
 export_if_set MACBOX_METAL_FPS_OVERLAY "$ENV_HUD"
 export_if_set MACBOX_METAL_MAX_TEX_DIM "$ENV_MAX_TEX_DIM"
+export_if_set MACBOX_SPILL_SHADERS "$ENV_SPILL_SHADERS"
+export_if_set MACBOX_METAL_LAZY_CPU_WRAPS "$ENV_LAZY_CPU_WRAPS"
+export_if_set MACBOX_COLD_UNRESIDENT "$ENV_COLD_UNRESIDENT"
+export_if_set MACBOX_METAL_RESIDENCY_DETACH "$ENV_RESIDENCY_DETACH"
+export_if_set MACBOX_MLOCK_XMEM "$ENV_MLOCK_XMEM"
+export_if_set MACBOX_TIGHT_HEAPS "$ENV_TIGHT_HEAPS"
+export_if_set MACBOX_TEXTURE_UNUSED_MB "$ENV_TEX_UNUSED_MB"
+export_if_set MACBOX_SPLIT_WRAPS_MB "$ENV_SPLIT_WRAPS_MB"
+export_if_set MACBOX_PIPELINE_WORKERS "$ENV_PIPELINE_WORKERS"
 export_if_set MACBOX_METAL_RT_COMPRESS "$ENV_RT_COMPRESS"
 export_if_set MACBOX_METAL_HW_RT "$ENV_HW_RT"
 export_if_set MACBOX_TEXTURE_BACK "$ENV_TEXBACK"
 export_if_set MACBOX_METAL_SERIAL_COMPUTE "$ENV_SERIAL_COMPUTE"
 export_if_set MACBOX_METAL_FAST_IR "$ENV_FAST_IR"
 export_if_set MACBOX_PAIRED_WAVES "$ENV_PAIRED_WAVES"
+export_if_set MACBOX_PAIRED_MAX_VGPRS "$ENV_PAIRED_MAX_VGPRS"
+export_if_set MACBOX_RENDER_SCALE "$ENV_RENDER_SCALE"
+export_if_set MACBOX_SHADER_OVERRIDE_DIR "$ENV_SHADER_OVERRIDE_DIR"
 export_if_set MACBOX_READ_WATCH "$ENV_READ_WATCH"
 export_if_set MACBOX_FAULT_TRACKING "$ENV_FAULT_TRACKING"
 export_if_set MACBOX_DSTORAGE_WORKERS "$ENV_DSTORAGE_WORKERS"
@@ -504,7 +577,8 @@ export_if_set MACBOX_STEER_RAMP "$ENV_STEER_RAMP"
 export_if_set MACBOX_PREWARM_ALL "$ENV_PREWARM"
 if [ -n "$ENV_PREWARM" ] && [ "$DRY_RUN" -eq 0 ]; then
     echo "macbox: prewarm: every pipeline the title creates is translated and compiled now;"
-    echo "macbox: prewarm: wait at the title screen for 'host pipelines all made', then quit and relaunch without --prewarm"
+    echo "macbox: prewarm: 'host pipelines all made' is logged after every batch; wait at the title screen until it stops"
+    echo "macbox: prewarm: coming back and the pipeline counts stop growing, then quit and relaunch without --prewarm"
 fi
 
 # Build gdk-run argument list while preserving any trailing `-- <title-args>` verbatim.

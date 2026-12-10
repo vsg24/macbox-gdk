@@ -447,6 +447,88 @@ fn every_lane_reaches_the_count_and_runs_nothing_there() {
     assert!(guarded("buffer_store_dword"));
 }
 
+/// An `if` body that spills and reloads live SGPRs (both the saved EXEC via
+/// `s_mov_b64` and a scalar value via `v_writelane_b32` / `v_readlane_b32`)
+/// around a wave64 ballot count still translates exact when walked, while
+/// overwriting a spilled lane read after the join or writing a non-spill VGPR
+/// with `v_writelane_b32` is rejected by `walk::idle`.
+#[test]
+fn saved_and_spilled_scalars_in_an_if_are_walked_and_unsafe_writelanes_rejected() {
+    let writelane = |v: u32, s: u32, lane: u32| [0xD761_0000 | v, ((128 + lane) << 9) | s];
+    let readlane = |s: u32, v: u32, lane: u32| [0xD760_0000 | s, ((128 + lane) << 9) | (256 + v)];
+
+    // 1. Safe: saved EXEC moved to s[8:9] and restored, s6 spilled to v5 lane 0
+    //    and reloaded inside the `if`, with an unrelated pre-spilled s7 in v5 lane 1
+    //    reloaded after the join.
+    let mut safe = start();
+    safe.extend([
+        sop1(6, 0x03, 129), // s_mov_b32 s6, 1
+        sop1(7, 0x03, 130), // s_mov_b32 s7, 2
+    ]);
+    safe.extend(writelane(5, 7, 1)); // pre-spill s7 in v5 lane 1
+    safe.extend([
+        SAVE,
+        INSIDE,
+        execz(11),
+        sop1(8, 0x04, 2),   // s_mov_b64 s[8:9], s[2:3]
+        sop1(2, 0x04, 128), // clobber s[2:3]
+        sop1(2, 0x04, 8),   // restore s[2:3]
+    ]);
+    safe.extend(writelane(5, 6, 0)); // spill s6 to v5 lane 0
+    safe.push(sop1(6, 0x03, 128));   // clobber s6
+    safe.extend(readlane(6, 5, 0));  // reload s6
+    safe.extend([ABOVE_40, COUNT, V1_IS_S12, RESTORE]);
+    safe.extend(readlane(7, 5, 1));  // reload pre-spilled s7 from untouched lane 1
+    safe.extend([0x4A02_0206, 0x4A02_0207]); // v_add_nc_u32 v1, s6/s7, v1
+    safe.extend(store(1, 0));
+    safe.push(S_ENDPGM);
+    assert!(
+        halves(&safe, false, walking()).is_ok(),
+        "saved/spilled SGPRs in an if should lower exact"
+    );
+
+    // 2. Unsafe: v5 lane 0 holds pre-spilled s7 before the `if`, the `if`
+    //    overwrites v5 lane 0 with s6 (different value!), and the code after
+    //    the join reloads v5 lane 0. `walk::idle` must reject this because
+    //    lanes that skipped the `if` would now see s6 instead of s7.
+    let mut bad_overwrite = start();
+    bad_overwrite.extend([
+        sop1(6, 0x03, 129), // s6 = 1
+        sop1(7, 0x03, 130), // s7 = 2
+    ]);
+    bad_overwrite.extend(writelane(5, 7, 0)); // pre-spill s7 to lane 0
+    bad_overwrite.extend([SAVE, INSIDE, execz(5)]);
+    bad_overwrite.extend(writelane(5, 6, 0)); // clobber lane 0 with s6!
+    bad_overwrite.extend([ABOVE_40, COUNT, V1_IS_S12, RESTORE]);
+    bad_overwrite.extend(readlane(7, 5, 0)); // reload lane 0 after join
+    bad_overwrite.push(0x4A02_0207);         // v_add_nc_u32 v1, s7, v1
+    bad_overwrite.extend(store(1, 0));
+    bad_overwrite.push(S_ENDPGM);
+    assert!(
+        halves(&bad_overwrite, false, walking()).is_err(),
+        "overwriting a pre-spilled lane read after join must not walk"
+    );
+
+    // 3. Unsafe: `v_writelane_b32` writes a real per-lane VGPR (v1) that is
+    //    stored after the join. Because `v_writelane_b32` ignores EXEC,
+    //    `walk::idle` must reject walking the skip.
+    let mut bad_vgpr = start();
+    bad_vgpr.extend([
+        sop1(6, 0x03, 129), // s6 = 1
+        SAVE,
+        INSIDE,
+        execz(5),
+    ]);
+    bad_vgpr.extend(writelane(1, 6, 0)); // writes lane 0 of v1 ignoring EXEC!
+    bad_vgpr.extend([ABOVE_40, COUNT, V1_IS_S12, RESTORE]);
+    bad_vgpr.extend(store(1, 0));
+    bad_vgpr.push(S_ENDPGM);
+    assert!(
+        halves(&bad_vgpr, false, walking()).is_err(),
+        "non-spill v_writelane_b32 live after join must not walk"
+    );
+}
+
 // ---- Loops the group goes round together, and the thread that runs alone ----
 //
 // The shape of the title's tile-list programs (`a tile-classification count shader`,
@@ -1005,6 +1087,89 @@ fn where_one_lane_hands_over_the_program_is_opened_in_part() {
     }
 }
 
+/// With `Options::halves_group_skip`, an opened `s_cbranch_execz` early-out or
+/// `if` skip over a cross-half hand-over is preserved as a threadgroup-uniform
+/// lockstep branch (`lockstep` shared-memory ballot reduction) instead of
+/// flattening the body unconditionally.
+#[test]
+fn group_skip_preserves_opened_execz_branches_in_lockstep() {
+    let mut empty_dxbc = Vec::new();
+    empty_dxbc.extend_from_slice(b"DXBC");
+    empty_dxbc.extend_from_slice(&[0u8; 16]);
+    empty_dxbc.extend_from_slice(&1u32.to_le_bytes());
+    empty_dxbc.extend_from_slice(&32u32.to_le_bytes());
+    empty_dxbc.extend_from_slice(&0u32.to_le_bytes());
+    let container = crate::Container::parse(&empty_dxbc).expect("empty dxbc");
+
+    // An `if` whose body holds a buffer store (non-trivial) is worth a lockstep
+    // group-skip branch, whereas `in_an_if()` (only 3 pure-VALU instructions)
+    // stays flattened to avoid paying 2 TG barriers for 3 instructions.
+    let mut in_if_with_store = start();
+    in_if_with_store.extend([SAVE, INSIDE, execz(5), ABOVE_40, COUNT, V1_IS_S12]);
+    in_if_with_store.extend(store(1, 0));
+    in_if_with_store.extend([RESTORE, S_ENDPGM]);
+
+    let base_opts = super::Options {
+        host_wave32: true,
+        narrow_waves: true,
+        halves_exchange: true,
+        halves_walk: true,
+        halves_whole_wave: true,
+        halves_fast_first: true,
+        ..Default::default()
+    };
+    for (label, words, expect_kept) in [
+        ("early_out", behind_an_early_out(), true),
+        ("in_if_with_store", in_if_with_store, true),
+        ("tiny_in_if", in_an_if(), false),
+    ] {
+        let n = native(&words, 128, 0);
+        let p = ir::build(&n.code, n.wave64, n.vgprs).expect("ir");
+        let st = structure::structure(&p).expect("st");
+        let res = resource::track(&p, &n.layout, n.stage, Some(&st)).expect("res");
+        let io = io::raise(&p, &n).expect("io");
+        let flat = super::emit_with(&container, &n, &p, &st, &io, &res, base_opts)
+            .unwrap_or_else(|e| panic!("{label} flat failed: {e}"));
+        let before = super::group_skip_stats();
+        let gs = super::emit_with(
+            &container,
+            &n,
+            &p,
+            &st,
+            &io,
+            &res,
+            super::Options {
+                halves_group_skip: true,
+                ..base_opts
+            },
+        )
+        .unwrap_or_else(|e| panic!("{label} group_skip failed: {e}"));
+        let after = super::group_skip_stats();
+        if expect_kept {
+            assert_ne!(
+                gs.dxil, flat.dxil,
+                "{label}: group_skip should emit lockstep branch instead of identical flattened DXIL"
+            );
+            assert_ne!(
+                before, after,
+                "{label}: group_skip should record kept lockstep branch ({before} -> {after})"
+            );
+        } else {
+            assert_eq!(
+                gs.dxil, flat.dxil,
+                "{label}: tiny pure-VALU body should stay flattened instead of paying 2 barriers"
+            );
+        }
+        #[cfg(windows)]
+        if let Ok(mut v) =
+            super::validator::Validator::load(super::validator::Validator::default_path().as_deref())
+        {
+            v.validate(&mut gs.dxil.clone())
+                .unwrap_or_else(|e| panic!("{label} group_skip DXIL validation failed: {e}"));
+        }
+    }
+}
+
 #[cfg(windows)]
 mod gpu {
     use super::super::host::{Dispatch, Host, Root, Stride, View};
@@ -1028,12 +1193,14 @@ mod gpu {
             root_srv_bytes: l.root_srv_bytes,
             memory: l.memory,
             memory_writes: l.memory_writes,
+            writes_title_memory: l.writes_title_memory,
             view_addresses: l.view_addresses,
             heap: l.heap,
             heap_writes: l.heap_writes,
             heap_domains: l.heap_domains,
             view_marks: l.view_marks,
             host_reads: Default::default(),
+            msl: None,
         };
         let views = [
             View::Texture(1, 1, &[[0.0; 4]]),

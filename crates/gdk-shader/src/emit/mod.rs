@@ -263,6 +263,7 @@
 //!   console never exports them).
 
 mod bitcode;
+pub use bitcode::msl::stats as direct_msl_stats;
 #[cfg(test)]
 mod census_tests;
 #[cfg(all(test, windows))]
@@ -353,6 +354,7 @@ mod valu_tests;
 #[cfg(all(test, windows))]
 mod waterfall_tests;
 mod walk;
+pub use walk::group_skip_stats;
 #[cfg(test)]
 mod walk_tests;
 #[cfg(test)]
@@ -658,6 +660,9 @@ pub struct HostShader {
     /// Whether the host binds the page bitmap `u0` in [`MEMORY_SPACE`]
     /// (pages written and pages missed): whenever [`HostShader::memory`].
     pub memory_writes: bool,
+    /// True when the shader actually writes to title memory (not merely
+    /// recording read-miss bits in the host `u0` bitmap).
+    pub writes_title_memory: bool,
     /// Whether it reads buffer views' title addresses or texture views'
     /// sizes from their descriptors: the host binds the view addresses `t1`
     /// in [`MEMORY_SPACE`] (module notes, "View addresses").
@@ -686,6 +691,9 @@ pub struct HostShader {
     /// through the heap at an index made of these (module notes, "Read
     /// marks").
     pub host_reads: std::sync::Arc<Vec<Vec<u32>>>,
+    /// Mac: optional direct MSL 3.2 compute shader source and threadgroup size,
+    /// bypassing DXIL + `metal-shaderconverter` when supported.
+    pub msl: Option<(String, [u32; 3])>,
 }
 
 impl HostShader {
@@ -942,6 +950,12 @@ pub struct Options {
     /// before it came (`MACBOX_HALVES_WHOLE_WAVE_LDS` lists the programs
     /// that keep it; mac, `internal notes`). The shader cache keys on it.
     pub halves_whole_wave_no_lds: bool,
+    /// With [`Options::halves_whole_wave`]: preserve non-trivial opened
+    /// `s_cbranch_execz` skips as threadgroup-uniform lockstep branches
+    /// (`GroupCond::AnyTrueUnmasked(EXEC)`) instead of flattening them, so
+    /// thread groups with `EXEC == 0` in all lanes skip the body in hardware.
+    /// The shader cache keys on it. Mac.
+    pub halves_group_skip: bool,
     /// A vector buffer load (`buffer_load_dword*`) through a descriptor the
     /// program builds around its own constant table (`s_getpc_b64`) reads
     /// the table's dwords, 0 past its byte count (`lower::code_table`; from
@@ -1062,6 +1076,13 @@ pub struct Options {
     /// exact with zero threadgroup barriers or shared-memory hand-overs.
     /// The shader cache keys on it.
     pub paired_waves: bool,
+    /// Coalesce title-memory read-miss marks into a single per-thread
+    /// first-miss-wins slot flushed once before shader return, ignoring
+    /// block-0 (`entry < 4096`) misses (`lower::mem_cache`). Removes cold
+    /// `if (miss) { atomicBinOp }` diamonds and their global memory write
+    /// alias barriers from inner loops while preserving dynamic page learning
+    /// for uncovered wrapped arenas. The shader cache keys on it. Mac.
+    pub coalesce_read_misses: bool,
 }
 
 /// The clean-up passes [`Options::shader_clean`] can ask for, by bit (mac;
@@ -1642,6 +1663,7 @@ fn emit_form_with(
             no_write_marks: options.no_write_marks,
             host_read_marks: options.host_read_marks,
             read_marks_verify: options.host_read_marks && options.read_marks_verify,
+            coalesce_read_misses: options.coalesce_read_misses,
         },
     };
     let l = match lower::lower_with(&parts(st, res), keep, lockstep) {
@@ -1678,12 +1700,14 @@ fn emit_form_with(
         root_srv_bytes: l.root_srv_bytes,
         memory: l.memory,
         memory_writes: l.memory_writes,
+        writes_title_memory: l.writes_title_memory,
         view_addresses: l.view_addresses,
         heap: l.heap,
         heap_writes: l.heap_writes,
         heap_domains: l.heap_domains,
         view_marks: l.view_marks,
         host_reads: std::sync::Arc::new(l.host_reads),
+        msl: l.msl,
     })
 }
 
@@ -2333,12 +2357,14 @@ mod tests {
             root_srv_bytes: Vec::new(),
             memory: false,
             memory_writes: false,
+            writes_title_memory: false,
             view_addresses: false,
             heap: false,
             heap_writes: false,
             heap_domains: 0,
             view_marks: false,
             host_reads: Default::default(),
+            msl: None,
         };
         let file = |var: &str, stage| {
             std::env::var(var).ok().map(|p| super::HostShader {
@@ -2353,12 +2379,14 @@ mod tests {
                 root_srv_bytes: Vec::new(),
                 memory: false,
                 memory_writes: false,
+            writes_title_memory: false,
                 view_addresses: false,
                 heap: false,
                 heap_writes: false,
                 heap_domains: 0,
                 view_marks: false,
                 host_reads: Default::default(),
+                msl: None,
             })
         };
         let ps = file("MACBOX_REF_PS", crate::HwStage::Ps).unwrap_or(ps);

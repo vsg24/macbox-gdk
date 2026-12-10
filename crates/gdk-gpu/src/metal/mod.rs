@@ -7,7 +7,7 @@
 //! zero-copy via `MTLResidencySet` / shared `MTLHeap`s, and command lists
 //! stream directly into Metal command buffers and `CAMetalLayer`.
 
-mod bridge;
+pub(crate) mod bridge;
 pub mod bvh_builder;
 pub(crate) mod format;
 pub(crate) mod frame_trace;
@@ -20,7 +20,7 @@ pub(crate) mod texture;
 #[cfg(test)]
 mod tests;
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -28,8 +28,8 @@ use bridge::ArchiveStatsArgs;
 #[cfg(test)]
 use bridge::RegionArgs;
 use bridge::{
-    Bridge, Call, InitArgs, LayerArgs, MlockOpArgs, NewBufferArgs, PipelineArgs, PresentArgs, ReleaseArgs, SubmitArgs,
-    WaitArgs, WrapArgs,
+    Bridge, Call, InitArgs, LayerArgs, MlockOpArgs, NewBufferArgs, PipelineArgs, PresentArgs, ReleaseArgs,
+    ShutdownArgs, SubmitArgs, WaitArgs, WrapArgs,
 };
 pub(crate) use bridge::{DepthArgs, SamplerArgs, TextureArgs, VertexInput, ViewArgs, blend_word};
 pub(crate) use stream::{Handle, Stream};
@@ -52,10 +52,11 @@ pub(crate) struct Metal {
     presenting: Mutex<Presenting>,
 }
 
+static METAL: OnceLock<Option<Metal>> = OnceLock::new();
+
 /// The Metal backend, made on first use; `None` when the bridge or the
 /// device is missing (said once, with why).
 pub(crate) fn metal() -> Option<&'static Metal> {
-    static METAL: OnceLock<Option<Metal>> = OnceLock::new();
     METAL
         .get_or_init(|| match make() {
             Ok(metal) => Some(metal),
@@ -65,6 +66,19 @@ pub(crate) fn metal() -> Option<&'static Metal> {
             }
         })
         .as_ref()
+}
+
+/// Unblocks Metal shared events and ends residency before process exit so
+/// macOS never wedges `AGXDeviceUserClient` teardown. No-op if Metal was
+/// never initialized, and idempotent across repeated calls.
+pub(crate) fn shutdown() {
+    static DONE: AtomicBool = AtomicBool::new(false);
+    if DONE.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    if let Some(Some(m)) = METAL.get() {
+        m.shutdown();
+    }
 }
 
 /// Words the library writes: the last serial the GPU finished, and how many
@@ -218,6 +232,14 @@ pub(crate) fn unix_watch_protect(from: usize, to: usize, ro: bool) -> Option<boo
     Some(a.ok != 0)
 }
 
+/// Diagnostic details returned when [`Metal::submit_words_opts_detailed`] fails.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SubmitFail {
+    pub(crate) bad: u64,
+    pub(crate) status: i32,
+    pub(crate) tag: u64,
+}
+
 /// A compute pipeline: its handle and thread-group size.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ComputePipeline {
@@ -285,7 +307,19 @@ impl Metal {
     /// Wraps `len` bytes of our memory at `va` (both page-aligned) as a Metal
     /// buffer, with no copy; resident until released.
     pub(crate) fn wrap(&self, va: *const u8, len: usize) -> Option<Wrapped> {
-        let mut a = WrapArgs { va: va as u64, len: len as u64, ..Default::default() };
+        self.wrap_opts(va, len, false)
+    }
+
+    /// Wraps `[va, va + len)` as a shared Metal buffer; when `no_resident` is
+    /// true (`MACBOX_METAL_LAZY_RESIDENCY`), skips adding it to the residency
+    /// set until `set_resident(handle, true)` is called on first GPU use.
+    pub(crate) fn wrap_opts(&self, va: *const u8, len: usize, no_resident: bool) -> Option<Wrapped> {
+        let mut a = WrapArgs {
+            va: va as u64,
+            len: len as u64,
+            flags: u64::from(no_resident),
+            ..Default::default()
+        };
         // SAFETY: the entry's struct; the memory is the caller's to share.
         unsafe { self.bridge.call(Call::Wrap, &mut a) };
         (a.ok != 0).then_some(Wrapped { handle: a.handle, gpu: a.gpu })
@@ -315,6 +349,14 @@ impl Metal {
         // SAFETY: the entry's struct.
         unsafe { self.bridge.call(Call::MlockOp, &mut a) };
         (a.locked_bytes, a.budget_bytes)
+    }
+
+    /// Queries the Metal device's real `currentAllocatedSize` in bytes.
+    pub(crate) fn current_allocated_bytes(&self) -> u64 {
+        let mut a = MlockOpArgs { op: 3, ..Default::default() };
+        // SAFETY: the entry's struct.
+        unsafe { self.bridge.call(Call::MlockOp, &mut a) };
+        a.budget_bytes
     }
 
     /// Allocates a shared, untracked Metal buffer of `len` zeroed bytes,
@@ -403,6 +445,30 @@ impl Metal {
         Ok(ComputePipeline { handle: a.handle, threads: a.threads })
     }
 
+    /// A compute pipeline compiled directly from MSL 3.2 source (`entry point main_cs`),
+    /// bypassing DXIL and `metal-shaderconverter`.
+    pub(crate) fn compute_pipeline_msl(&self, msl: &str, threads: [u64; 3]) -> Result<ComputePipeline, String> {
+        let bytes = msl.as_bytes();
+        let mut a = PipelineArgs {
+            kind: 100,
+            dxil: bytes.as_ptr() as u64,
+            len: bytes.len() as u64,
+            ok: 0,
+            handle: 0,
+            threads,
+            convert_us: 0,
+            build_us: 0,
+            err: [0; 256],
+        };
+        // SAFETY: the entry's struct; `bytes` outlives the call.
+        unsafe { self.bridge.call(Call::Pipeline, &mut a) };
+        if a.ok == 0 {
+            return Err(bridge::text(&a.err));
+        }
+        tracing::debug!(convert_us = a.convert_us, build_us = a.build_us, "metal: direct MSL compute pipeline");
+        Ok(ComputePipeline { handle: a.handle, threads: a.threads })
+    }
+
     /// A render pipeline from a vertex (or, with `mesh`, a mesh) program and
     /// an optional fragment program, each a DXIL container that carries its
     /// own root signature.
@@ -466,23 +532,54 @@ impl Metal {
     /// Encodes `stream` into one command buffer and commits it; the serial
     /// [`Metal::completed`] reaches when the GPU has finished it, or the
     /// word where decoding stopped.
+    #[allow(dead_code)]
     pub(crate) fn submit(&self, stream: &mut Stream) -> Result<u64, u64> {
+        self.submit_opts(stream, 0)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn submit_opts(&self, stream: &mut Stream, flags: u64) -> Result<u64, u64> {
         let words = stream.sealed();
-        let mut a = SubmitArgs { stream: words.as_ptr() as u64, words: words.len() as u64, ..Default::default() };
-        // SAFETY: the entry's struct; the stream and its argument bytes
-        // outlive the call (the library copies arguments as it encodes).
-        unsafe { self.bridge.call(Call::Submit, &mut a) };
-        if a.ok == 0 { Err(a.bad) } else { Ok(a.serial) }
+        self.submit_words_opts(words, flags)
+    }
+
+    pub(crate) fn submit_opts_detailed(&self, stream: &mut Stream, flags: u64) -> Result<u64, SubmitFail> {
+        let words = stream.sealed();
+        self.submit_words_opts_detailed(words, flags)
     }
 
     /// [`Metal::submit`] of a stream sealed already ([`Stream::sealed`]),
     /// which nothing recorded into since.
+    #[allow(dead_code)]
     pub(crate) fn submit_words(&self, words: &[u64]) -> Result<u64, u64> {
-        let mut a = SubmitArgs { stream: words.as_ptr() as u64, words: words.len() as u64, ..Default::default() };
+        self.submit_words_opts(words, 0)
+    }
+
+    /// [`Metal::submit_words`] with queue/ordering flags (`flags & 1`: async
+    /// compute queue; `flags & 2`: texture upload stream on direct queue).
+    #[allow(dead_code)]
+    pub(crate) fn submit_words_opts(&self, words: &[u64], flags: u64) -> Result<u64, u64> {
+        self.submit_words_opts_detailed(words, flags).map_err(|f| f.bad)
+    }
+
+    /// Detailed variant of [`Metal::submit_words_opts`] that also returns the
+    /// Unix-call `NTSTATUS` and bridge diagnostic tag (`SubmitArgs::serial`)
+    /// when a submission fails.
+    pub(crate) fn submit_words_opts_detailed(&self, words: &[u64], flags: u64) -> Result<u64, SubmitFail> {
+        let mut a = SubmitArgs {
+            stream: words.as_ptr() as u64,
+            words: words.len() as u64,
+            flags,
+            ..Default::default()
+        };
         // SAFETY: the entry's struct; the words and the argument bytes they
         // point at outlive the call.
-        unsafe { self.bridge.call(Call::Submit, &mut a) };
-        if a.ok == 0 { Err(a.bad) } else { Ok(a.serial) }
+        let status = unsafe { self.bridge.call(Call::Submit, &mut a) };
+        if status != 0 || a.ok == 0 {
+            Err(SubmitFail { bad: a.bad, status, tag: a.serial })
+        } else {
+            Ok(a.serial)
+        }
     }
 
     /// The last serial the GPU finished (one atomic load).
@@ -534,6 +631,20 @@ impl Metal {
         // SAFETY: the entry's struct.
         unsafe { self.bridge.call(Call::Sampler, &mut desc) };
         (desc.ok != 0).then_some(Object { handle: desc.handle, resource_id: desc.resource_id })
+    }
+
+    /// Runs [`Call::Shutdown`] to drain in-flight work, unblock shared events,
+    /// and end residency before process exit.
+    fn shutdown(&self) -> ShutdownArgs {
+        let mut a = ShutdownArgs::default();
+        // SAFETY: `ShutdownArgs` matches `struct shutdown_args` in `metal-bridge.sh`.
+        unsafe { self.bridge.call(Call::Shutdown, &mut a) };
+        a
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shutdown_for_test(&self) -> ShutdownArgs {
+        self.shutdown()
     }
 
     /// The pipeline archive's counters; with `flush`, after queued
@@ -775,6 +886,7 @@ impl Metal {
                     sync = %crate::descriptor::take_metal_sync_stats(frames),
                     up = %texture::take_upload_stats(frames),
                     watch = %crate::watch::frame_line(frames),
+                    msl = %crate::pipeline::metal::direct_msl_stats(),
                     "metal cpu breakdown"
                 );
                 tracing::info!(frame, "{}", p.times.line());
@@ -784,6 +896,17 @@ impl Metal {
             p.fast_verify_frames = 0;
             (p.sums, p.report_ns) = (frame_sums(), now.elapsed().as_nanos() as u64);
         }
+    }
+
+    /// Puts wrap `handle` into (`resident = true`) or removes it from
+    /// (`resident = false`) Metal's wrap residency set (`MACBOX_COLD_UNRESIDENT`).
+    pub(crate) fn set_resident(&self, handle: Handle, resident: bool) {
+        let mut args = bridge::ResidencyArgs {
+            handle,
+            resident: u64::from(resident),
+        };
+        // SAFETY: `ResidencyArgs` matches `struct residency_args` at `Call::SetResidency`.
+        unsafe { self.bridge.call(Call::SetResidency, &mut args) };
     }
 
     /// Puts a Metal layer on the title's window, or on a window of ours

@@ -25,8 +25,17 @@ use super::*;
 /// `None`: a read in divergent code may see a write made in divergent code
 /// since the last barrier. A write in divergent code after a read there gets
 /// no barrier, as before.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn split_wave_barriers(p: &Program, st: &Structured) -> Option<Set<(usize, usize)>> {
-    split_wave_barriers_in(p, &in_step(p, st), false)
+    split_wave_barriers_with(p, st, None)
+}
+
+pub(crate) fn split_wave_barriers_with(
+    p: &Program,
+    st: &Structured,
+    lockstep: Option<&super::super::lockstep::Plan>,
+) -> Option<Set<(usize, usize)>> {
+    split_wave_barriers_in(p, &in_step_with(p, st, lockstep), false)
 }
 
 /// [`split_wave_barriers`] with the blocks barriers may go in given
@@ -141,7 +150,16 @@ pub(crate) fn split_wave_barriers_in(
 /// Scalars are assumed alike until shown otherwise (a loop counter needs
 /// itself), and the regions and the scalars are narrowed together to a
 /// fixed point. With an indirect branch, the blocks each lane runs once.
+#[allow(dead_code)]
 pub(crate) fn in_step(p: &Program, st: &Structured) -> Vec<bool> {
+    in_step_with(p, st, None)
+}
+
+pub(crate) fn in_step_with(
+    p: &Program,
+    st: &Structured,
+    lockstep: Option<&super::super::lockstep::Plan>,
+) -> Vec<bool> {
     let Some(regions) = halves::branch_regions(st) else {
         return once_per_lane(p);
     };
@@ -165,7 +183,6 @@ pub(crate) fn in_step(p: &Program, st: &Structured) -> Vec<bool> {
             _ => true,
         }
     };
-
     // Dense value table: avoids per-iteration HashSet allocations and O(chain_len)
     // full-program rescans on large shaders (e.g. unrolled software-BVH walks).
     let mut num_vals: usize = 0;
@@ -201,6 +218,9 @@ pub(crate) fn in_step(p: &Program, st: &Structured) -> Vec<bool> {
         let LaneExit::Branch { when, .. } = st.exits[*d] else {
             continue;
         };
+        if lockstep.is_some_and(|l| l.branches.contains_key(d)) {
+            continue;
+        }
         let support = st.bools.support(when);
         let mut uniforms = Vec::with_capacity(support.len());
         let mut all_uniform = true;
@@ -354,4 +374,123 @@ pub(crate) fn once_per_lane(p: &Program) -> Vec<bool> {
             !reach(b, false, None)[b] && !ends_around
         })
         .collect()
+}
+
+/// Returns the `(block, inst)` sites of `s_barrier` and `s_waitcnt_vscnt`
+/// instructions that genuinely require a device UAV memory fence (`dx.op.barrier`
+/// bit 2). Pure-LDS barriers before a shader's final UAV store (or after all
+/// memory accesses) only need `mem_threadgroup` (`1 | 8`).
+pub(super) fn uav_fence_sites(
+    p: &Program,
+    writes_uavs: bool,
+    device_sync: bool,
+) -> super::Set<(usize, usize)> {
+    let mut sites = super::Set::default();
+    if !writes_uavs {
+        return sites;
+    }
+    let is_sync = |inst: &crate::ir::Inst| {
+        matches!(inst.fields, Fields::Sopp { .. }) && inst.name() == "s_barrier"
+            || matches!(inst.fields, Fields::Sop { .. }) && inst.name() == "s_waitcnt_vscnt"
+    };
+    if device_sync {
+        for (b, block) in p.blocks.iter().enumerate() {
+            for (i, inst) in block.insts.iter().enumerate() {
+                if is_sync(inst) {
+                    sites.insert((b, i));
+                }
+            }
+        }
+        return sites;
+    }
+    let is_uav_write = |inst: &crate::ir::Inst| {
+        matches!(
+            inst.fields,
+            Fields::Image { .. } | Fields::Buffer { .. } | Fields::Flat { .. }
+        ) && (inst.name().contains("store") || inst.name().contains("atomic"))
+    };
+    let is_mem_op = |inst: &crate::ir::Inst| {
+        matches!(
+            inst.fields,
+            Fields::Image { .. }
+                | Fields::Buffer { .. }
+                | Fields::Flat { .. }
+                | Fields::Smem { .. }
+        )
+    };
+    let n = p.blocks.len();
+    let block_write: Vec<bool> = p
+        .blocks
+        .iter()
+        .map(|b| b.insts.iter().any(is_uav_write))
+        .collect();
+    let block_mem: Vec<bool> = p
+        .blocks
+        .iter()
+        .map(|b| b.insts.iter().any(is_mem_op))
+        .collect();
+    let mut write_in = vec![false; n];
+    let mut write_out = block_write.clone();
+    loop {
+        let mut changed = false;
+        for b in 0..n {
+            let incoming = p.blocks[b].preds.iter().any(|&pred| write_out[pred]);
+            if incoming && !write_in[b] {
+                write_in[b] = true;
+                changed = true;
+            }
+            let outgoing = write_in[b] || block_write[b];
+            if outgoing && !write_out[b] {
+                write_out[b] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let mut mem_out = vec![false; n];
+    let mut mem_in = block_mem.clone();
+    loop {
+        let mut changed = false;
+        for b in (0..n).rev() {
+            let outgoing = p.blocks[b]
+                .exit
+                .successors()
+                .into_iter()
+                .any(|s| mem_in[s]);
+            if outgoing && !mem_out[b] {
+                mem_out[b] = true;
+                changed = true;
+            }
+            let incoming = mem_out[b] || block_mem[b];
+            if incoming && !mem_in[b] {
+                mem_in[b] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    for (b, block) in p.blocks.iter().enumerate() {
+        let mut seen_write = write_in[b];
+        let mut write_before = Vec::with_capacity(block.insts.len());
+        for inst in &block.insts {
+            write_before.push(seen_write);
+            if is_uav_write(inst) {
+                seen_write = true;
+            }
+        }
+        let mut seen_mem = mem_out[b];
+        for (i, inst) in block.insts.iter().enumerate().rev() {
+            if is_sync(inst) && write_before[i] && seen_mem {
+                sites.insert((b, i));
+            }
+            if is_mem_op(inst) {
+                seen_mem = true;
+            }
+        }
+    }
+    sites
 }

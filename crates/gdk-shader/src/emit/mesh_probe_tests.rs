@@ -452,12 +452,14 @@ mod gpu {
             root_srv_bytes: Vec::new(),
             memory: false,
             memory_writes: false,
+            writes_title_memory: false,
             view_addresses: false,
             heap: false,
             heap_writes: false,
             heap_domains: 0,
             view_marks: false,
             host_reads: Default::default(),
+            msl: None,
         };
         let ps = pixel_shader(p, n);
         let root = host.root_signature_for(&[(&ms, D3D12_SHADER_VISIBILITY_MESH)])?;

@@ -26,6 +26,8 @@ mod crash;
 pub mod masked;
 pub mod wide;
 #[cfg(windows)]
+pub mod detour;
+#[cfg(windows)]
 mod patch;
 pub mod prepare;
 #[cfg(any(windows, test))]
@@ -54,8 +56,8 @@ mod windows;
 pub use crash::save_on_crash;
 #[cfg(windows)]
 pub use crash::{
-    locate, log_crash, log_crashes_to, nop_clwb_loops, note_title_output, report_crashes,
-    report_unhandled,
+    locate, log_crash, log_crashes_to, nop_clwb_loops, note_title_output, on_fatal_exit,
+    report_crashes, report_unhandled,
 };
 #[cfg(windows)]
 pub use patch::{patch_code, redirect_direct_call};

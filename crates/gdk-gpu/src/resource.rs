@@ -898,6 +898,10 @@ struct Resource {
     /// The creation's initial state and clear value, for the host texture.
     #[cfg(windows)]
     made_with: (u32, Option<[u32; 5]>),
+    /// The title mapped this texture to read it (`Map` with a read range
+    /// that is null or not empty): what the GPU writes to it is copied back
+    /// to title memory ([`crate::texback`]), as for the kinds named there.
+    read_mapped: std::sync::atomic::AtomicBool,
 }
 
 /// A title texture's host copy and the state it is in. The title's barriers
@@ -1671,6 +1675,12 @@ pub(crate) fn texture_desc(this: This) -> Option<[u32; 14]> {
     Some(words)
 }
 
+/// Whether the title mapped texture `this` to read it (`map`).
+#[cfg(windows)]
+pub(crate) fn read_mapped(this: This) -> bool {
+    !this.is_null() && resource(this).read_mapped.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Width, height and format of title texture `this` if it is a 2D texture
 /// of one sample (`crate::texback`'s kinds); `None` otherwise.
 #[cfg(windows)]
@@ -2440,6 +2450,7 @@ fn hand_out_resource(
         #[cfg(windows)]
         // SAFETY: the title passes a whole clear value (or null).
         made_with: (state, (!clear.is_null()).then(|| unsafe { clear.cast::<[u32; 5]>().read_unaligned() })),
+        read_mapped: std::sync::atomic::AtomicBool::new(false),
     });
     #[cfg(windows)]
     if desc.dimension == BUFFER {
@@ -3002,8 +3013,27 @@ extern "system" fn resource_release(this: This) -> u32 {
     object::release_boxed::<Resource>(this)
 }
 /// Memory is always mapped (subresources are not told apart yet); a null
-/// `out` only asks for residency.
-extern "system" fn map(this: This, _sub: u32, _read: *const c_void, out: *mut *mut u8) -> HRESULT {
+/// `out` only asks for residency. A texture mapped to be read (a read range
+/// that is null or not empty, D3D12's `pReadRange`) is noted: the CPU reads
+/// what the GPU wrote there, which lands in title memory only when copied
+/// back ([`read_mapped`]).
+extern "system" fn map(this: This, _sub: u32, read: *const c_void, out: *mut *mut u8) -> HRESULT {
+    let reads = read.is_null() || {
+        // SAFETY: a read range is two pointer-sized words (begin, end).
+        let [begin, end] = unsafe { read.cast::<[usize; 2]>().read_unaligned() };
+        end > begin
+    };
+    let r = resource(this);
+    if reads && r.desc.dimension != BUFFER && !r.read_mapped.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        tracing::info!(
+            width = r.desc.width,
+            height = r.desc.height,
+            format = r.desc.format,
+            layout = r.desc.layout,
+            resource = ?this,
+            "a texture mapped to be read: GPU writes to it are copied back"
+        );
+    }
     if !out.is_null() {
         // SAFETY: checked non-null; the title passes room for a pointer.
         unsafe { out.write(resource(this).data()) };

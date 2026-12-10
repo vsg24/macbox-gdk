@@ -115,11 +115,28 @@
 //! for the safe kind: a half-local answer beside an exact one could put the
 //! slots its threads share in the wrong place.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use super::*;
 use crate::gfx10::Fields;
 use crate::ir::walk::Skip;
-use crate::ir::{EXEC, Reg};
+use crate::ir::{EXEC, Exit, Reg};
+use crate::native::StageIo;
 use crate::structure::{Atom, Bool, Map, Structured};
+
+static GROUP_SKIP_KEPT: AtomicU64 = AtomicU64::new(0);
+static GROUP_SKIP_BRANCHES: AtomicU64 = AtomicU64::new(0);
+static GROUP_SKIP_FALLBACK: AtomicU64 = AtomicU64::new(0);
+
+/// Telemetry summary for `Options::halves_group_skip`.
+pub fn group_skip_stats() -> String {
+    format!(
+        "kept={} branches={} fallback={}",
+        GROUP_SKIP_KEPT.load(Ordering::Relaxed),
+        GROUP_SKIP_BRANCHES.load(Ordering::Relaxed),
+        GROUP_SKIP_FALLBACK.load(Ordering::Relaxed),
+    )
+}
 
 thread_local! {
     /// Local fix: whether the program translated next on this thread may
@@ -184,7 +201,7 @@ pub(super) fn exact(input: &EmitInput<'_>, options: Options) -> Option<HostShade
     let start = (input.p, input.st, input.io, input.res);
     let mode = WALK_PARTIAL.get();
     let keep_partial = options.halves_local && (mode == 1 || mode == 2 && partial_safe(input.p));
-    let made = open_keeping(native, start, options.halves_whole_wave, keep_partial, |(p, st, io, res), local| {
+    let made = open_keeping_skips(native, start, options.halves_whole_wave, keep_partial, |(p, st, io, res), local| {
         let form = EmitInput {
             c: input.c,
             native,
@@ -210,9 +227,219 @@ pub(super) fn exact(input: &EmitInput<'_>, options: Options) -> Option<HostShade
         };
         emit_form(&form, options, None)
     });
-    let (made, partial) = made?;
+    let (made, partial, opened_ats) = made?;
+    if !partial
+        && options.halves_group_skip
+        && options.halves_whole_wave
+        && !opened_ats.is_empty()
+    {
+        if let Some(gs) = group_skip_exact(input, options, &opened_ats) {
+            KEPT_PARTIAL.set(false);
+            return Some(gs);
+        }
+        GROUP_SKIP_FALLBACK.fetch_add(1, Ordering::Relaxed);
+    }
     KEPT_PARTIAL.set(partial);
     Some(made)
+}
+
+/// Whether preserving skip `at` as a threadgroup-uniform lockstep branch
+/// (`GroupCond::AnyTrueUnmasked(EXEC)`, 2 TG barriers + 4B/wave LDS) is likely
+/// to beat executing the flattened body when `EXEC == 0` across the group.
+fn worth_group_skip(p: &ir::Program, at: usize) -> bool {
+    let Some((_, inside, join)) = ir::walk::skip(p, at) else {
+        return false;
+    };
+    if join.is_none() {
+        return true;
+    }
+    let mut insts = 0usize;
+    let mut blocks = 0usize;
+    for (b, block) in p.blocks.iter().enumerate() {
+        if !inside[b] {
+            continue;
+        }
+        blocks += 1;
+        insts += block.insts.len();
+        if blocks >= 2 || insts >= 12 {
+            return true;
+        }
+        for inst in &block.insts {
+            if matches!(
+                inst.fields,
+                Fields::Buffer { .. }
+                    | Fields::Image { .. }
+                    | Fields::Flat { .. }
+                    | Fields::Smem { .. }
+                    | Fields::Ds { .. }
+            ) || inst.name() == "s_barrier"
+                || inst.name().starts_with("v_readfirstlane")
+                || inst.name().starts_with("v_readlane")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Re-lowers an exact `walk` shader keeping its non-trivial opened
+/// `s_cbranch_execz` / far `s_cbranch_execnz` skips as threadgroup-uniform
+/// lockstep branches (`GroupCond::AnyTrueUnmasked(EXEC)`), so empty thread
+/// groups (`EXEC == 0` everywhere) skip the body in hardware instead of
+/// executing flattened selects and inner barriers.
+fn group_skip_exact(
+    input: &EmitInput<'_>,
+    options: Options,
+    opened_ats: &[usize],
+) -> Option<HostShader> {
+    let native = input.native;
+    let StageIo::Cs(cs) = &native.io else {
+        return None;
+    };
+    let threads: u32 = cs.threads.iter().product();
+    if threads <= 32 || threads > 1024 {
+        return None;
+    }
+    let n = input.p.blocks.len();
+    let mut gs_set: Vec<usize> = opened_ats
+        .iter()
+        .copied()
+        .filter(|&at| at < n && worth_group_skip(input.p, at))
+        .collect();
+    if gs_set.is_empty() {
+        return None;
+    }
+    for _ in 0..=opened_ats.len() {
+        let mut flatten_flags = vec![false; n];
+        let mut any_flat = false;
+        for &at in opened_ats {
+            if at < n && !gs_set.contains(&at) {
+                flatten_flags[at] = true;
+                any_flat = true;
+            }
+        }
+        let (p_owned, flat_skips) = if any_flat {
+            let (q, skips) = ir::walk::walked_blocks(input.p, &flatten_flags)?;
+            (Some(q), skips)
+        } else {
+            (None, Vec::new())
+        };
+        let p_gs = p_owned.as_ref().unwrap_or(input.p);
+
+        let mut kept_skips = Vec::with_capacity(gs_set.len());
+        let mut dropped = false;
+        let mut next_gs = Vec::with_capacity(gs_set.len());
+        for &at in &gs_set {
+            if let Some(s) = ir::walk::kept_skip(p_gs, at) {
+                kept_skips.push(s);
+                next_gs.push(at);
+            } else {
+                dropped = true;
+            }
+        }
+        if dropped {
+            gs_set = next_gs;
+            if gs_set.is_empty() {
+                return None;
+            }
+            continue;
+        }
+
+        let mut lockstep_branch_flags = vec![false; n];
+        for &at in &gs_set {
+            lockstep_branch_flags[at] = true;
+        }
+        let st_gs = structure::structure_lockstep(p_gs, &lockstep_branch_flags).ok()?;
+        let res_gs = resource::track(p_gs, &native.layout, native.stage, Some(&st_gs)).ok()?;
+        let io_gs = io::raise(p_gs, native).ok()?;
+        let (tog_blocks, tog_looped) = lower::together_blocks(
+            p_gs,
+            &st_gs,
+            &io_gs,
+            &res_gs,
+            options.halves_whole_wave,
+            &lockstep_branch_flags,
+        );
+
+        // Every lockstep skip branch executes threadgroup barriers, so every
+        // thread of the group must arrive at `at` together.
+        if !gs_set.iter().all(|&at| tog_blocks[at]) {
+            gs_set.retain(|&at| tog_blocks[at]);
+            if gs_set.is_empty() {
+                return None;
+            }
+            continue;
+        }
+
+        let mut all_skips = kept_skips.clone();
+        all_skips.extend(flat_skips);
+        if !idle(p_gs, &st_gs, input.p, input.st, &all_skips, options.halves_whole_wave) {
+            return None;
+        }
+
+        let mut branches = Map::default();
+        for s in &kept_skips {
+            let Exit::Branch { taken, not_taken } = p_gs.blocks[s.at].exit else {
+                return None;
+            };
+            let last = p_gs.blocks[s.at].insts.last()?;
+            let (stay, exit) = if last.name() == "s_cbranch_execnz" {
+                (taken, not_taken)
+            } else {
+                (not_taken, taken)
+            };
+            let &exec = st_gs.masks.get(&s.exec)?;
+            let cond = if exec == Bool::TRUE {
+                lockstep::GroupCond::Const(true)
+            } else if exec == Bool::FALSE {
+                lockstep::GroupCond::Const(false)
+            } else {
+                lockstep::GroupCond::AnyTrueUnmasked(exec)
+            };
+            branches.insert(
+                s.at,
+                lockstep::GroupBranch {
+                    exec: Bool::TRUE,
+                    cond,
+                    stay,
+                    exit,
+                },
+            );
+        }
+        let n_branches = branches.len() as u64;
+        let plan = lockstep::Plan {
+            blocks: tog_blocks,
+            looped: tog_looped,
+            branches,
+            barriers: Default::default(),
+            syncs_lds: false,
+            paired: false,
+            padded_only: false,
+        };
+        let strict = Options {
+            halves_local: false,
+            halves_shared_lds: if !options.halves_whole_wave_no_lds {
+                false
+            } else {
+                options.halves_shared_lds
+            },
+            ..options
+        };
+        let form = EmitInput {
+            c: input.c,
+            native,
+            p: p_gs,
+            st: &st_gs,
+            io: &io_gs,
+            res: &res_gs,
+        };
+        let shader = emit_form_with(&form, strict, None, Some(&plan)).ok()?;
+        GROUP_SKIP_KEPT.fetch_add(1, Ordering::Relaxed);
+        GROUP_SKIP_BRANCHES.fetch_add(n_branches, Ordering::Relaxed);
+        return Some(shader);
+    }
+    None
 }
 
 /// A program as the stages before the emitter leave it.
@@ -241,14 +468,27 @@ pub(super) fn open<T>(
 /// [`open`]; with `keep_partial` (half-local reads allowed), where no form
 /// is exact everywhere, the form [`partial`] opens in part, if any: `true`
 /// with it (local fix).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn open_keeping<T>(
     native: &NativeProgram,
     start: Stages<'_>,
     whole_wave: bool,
     keep_partial: bool,
-    mut lower: impl FnMut(Stages<'_>, bool) -> Result<T, ShaderError>,
+    lower: impl FnMut(Stages<'_>, bool) -> Result<T, ShaderError>,
 ) -> Option<(T, bool)> {
+    open_keeping_skips(native, start, whole_wave, keep_partial, lower)
+        .map(|(made, partial, _)| (made, partial))
+}
+
+fn open_keeping_skips<T>(
+    native: &NativeProgram,
+    start: Stages<'_>,
+    whole_wave: bool,
+    keep_partial: bool,
+    mut lower: impl FnMut(Stages<'_>, bool) -> Result<T, ShaderError>,
+) -> Option<(T, bool, Vec<usize>)> {
     let mut form: Option<Form> = None;
+    let mut opened_ats: Vec<usize> = Vec::new();
     // With `keep_partial`: the half-local reads of the program as it stands,
     // and of `form` once it has been lowered with them.
     let mut base: Option<Vec<lower::LocalRead>> = None;
@@ -288,7 +528,7 @@ pub(super) fn open_keeping<T>(
             let Ok(st) = structure::structure(&p) else {
                 break 'next None;
             };
-            if !idle(&p, &st, &skips, whole_wave) {
+            if !idle(&p, &st, cur.0, cur.1, &skips, whole_wave) {
                 break 'next None;
             }
             let Ok(res) = resource::track(&p, &native.layout, native.stage, Some(&st)) else {
@@ -297,13 +537,18 @@ pub(super) fn open_keeping<T>(
             let Ok(io) = io::raise(&p, native) else {
                 break 'next None;
             };
+            for s in &skips {
+                if !opened_ats.contains(&s.at) {
+                    opened_ats.push(s.at);
+                }
+            }
             Some(Form { p, st, io, res })
         };
         let Some(next) = next else {
             break;
         };
         if let Ok(made) = lower((&next.p, &next.st, &next.io, &next.res), false) {
-            return Some((made, false));
+            return Some((made, false, opened_ats));
         }
         form = Some(next);
         opened = None;
@@ -325,7 +570,7 @@ pub(super) fn open_keeping<T>(
             full
         }
     };
-    partial(native, start, whole_wave, &base, &full, &mut lower).map(|made| (made, true))
+    partial(native, start, whole_wave, &base, &full, &mut lower).map(|made| (made, true, Vec::new()))
 }
 
 /// Local fix: where no opened form of the program is exact everywhere, the
@@ -389,7 +634,7 @@ fn partial<T>(
     }
     let (p, skips) = ir::walk::walked(start.0, &around)?;
     let st = structure::structure(&p).ok()?;
-    if !idle(&p, &st, &skips, whole_wave) {
+    if !idle(&p, &st, start.0, start.1, &skips, whole_wave) {
         return None;
     }
     let res = resource::track(&p, &native.layout, native.stage, Some(&st)).ok()?;
@@ -435,8 +680,117 @@ fn walked_by_idle(p: &ir::Program, st: &Structured, skips: &[Skip]) -> Vec<bool>
 }
 
 
-/// Whether, in the program `p` that [`ir::walk::walked`] made, a lane
-/// outside the EXEC a left-out skip tested does nothing in the skip's
+/// A use of a VGPR value in `p`, built lazily when a skip contains
+/// `v_writelane_b32`.
+#[derive(Clone, Copy)]
+enum VgprUse {
+    Phi(ir::Value),
+    Inst(usize, usize),
+}
+
+/// Builds a map `vgpr_value -> uses` across `p`.
+fn vgpr_uses(p: &ir::Program) -> Map<ir::Value, Vec<VgprUse>> {
+    let mut uses: Map<ir::Value, Vec<VgprUse>> = Map::default();
+    for (bi, block) in p.blocks.iter().enumerate() {
+        for phi in &block.phis {
+            if matches!(phi.reg, Reg::V(_)) {
+                for &a in &phi.args {
+                    uses.entry(a).or_default().push(VgprUse::Phi(phi.value));
+                }
+            }
+        }
+        for (ii, inst) in block.insts.iter().enumerate() {
+            for &(reg, v) in &inst.reads {
+                if matches!(reg, Reg::V(_)) {
+                    uses.entry(v).or_default().push(VgprUse::Inst(bi, ii));
+                }
+            }
+        }
+    }
+    uses
+}
+
+/// Whether `v_writelane_b32` at `(x, i)` inside `s` is purely an SGPR spill
+/// write that `lower` never materializes and that changes no restored read
+/// outside `s.inside`: every transitive use of its VGPR result is either
+/// another `v_writelane_b32`'s old-VGPR input or a `v_readlane_b32` resolved
+/// by `st.restored`, and every such `v_readlane_b32` outside `s.inside` was
+/// already resolved by `prev_st.restored` before the skip was removed.
+fn pure_spill_write(
+    p: &ir::Program,
+    st: &Structured,
+    prev_p: &ir::Program,
+    prev_st: &Structured,
+    s: &Skip,
+    uses: &Map<ir::Value, Vec<VgprUse>>,
+    w: ir::Value,
+) -> bool {
+    let mut seen = crate::structure::Set::default();
+    let mut stack = vec![w];
+    seen.insert(w);
+    while let Some(cur) = stack.pop() {
+        let Some(list) = uses.get(&cur) else {
+            continue;
+        };
+        for &u in list {
+            match u {
+                VgprUse::Phi(pv) => {
+                    if seen.insert(pv) {
+                        stack.push(pv);
+                    }
+                }
+                VgprUse::Inst(bx, ix) => {
+                    let inst = &p.blocks[bx].insts[ix];
+                    if inst.name() == "v_writelane_b32" {
+                        let crate::gfx10::Fields::Valu(v) = &inst.fields else {
+                            return false;
+                        };
+                        let Some(crate::gfx10::Operand::Vector { reg, .. }) = v.dst else {
+                            return false;
+                        };
+                        if inst.read(Reg::V(reg)) != Some(cur)
+                            || inst
+                                .reads
+                                .iter()
+                                .any(|&(r, rv)| rv == cur && r != Reg::V(reg))
+                        {
+                            return false;
+                        }
+                        let Some(next_w) = inst.write(Reg::V(reg)) else {
+                            return false;
+                        };
+                        if seen.insert(next_w) {
+                            stack.push(next_w);
+                        }
+                    } else if inst.name() == "v_readlane_b32"
+                        && inst
+                            .writes
+                            .first()
+                            .is_some_and(|wr| st.restored.contains_key(&wr.1))
+                    {
+                        if !s.inside[bx] {
+                            let same_before = prev_p.blocks[bx]
+                                .insts
+                                .get(ix)
+                                .filter(|pi| pi.machine.offset == inst.machine.offset)
+                                .and_then(|pi| pi.writes.first())
+                                .is_some_and(|pw| prev_st.restored.contains_key(&pw.1));
+                            if !same_before {
+                                return false;
+                            }
+                        }
+                    } else {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Whether, in the program `p` that [`ir::walk::walked`] made from `prev_p`,
+/// a lane outside the EXEC a left-out skip tested does nothing in the skip's
 /// region (the module notes, 2).
 ///
 /// A loop in the region joins EXEC at its head, and the join is a mask of
@@ -448,11 +802,19 @@ fn walked_by_idle(p: &ir::Program, st: &Structured, skips: &[Skip]) -> Vec<bool>
 /// "Whole-wave code") such a lane may also run vector arithmetic of the
 /// region, where nothing after the region reads what it leaves in its
 /// VGPRs ([`unread_after`]).
-pub(super) fn idle(p: &ir::Program, st: &Structured, skips: &[Skip], whole_wave: bool) -> bool {
+pub(super) fn idle(
+    p: &ir::Program,
+    st: &Structured,
+    prev_p: &ir::Program,
+    prev_st: &Structured,
+    skips: &[Skip],
+    whole_wave: bool,
+) -> bool {
     let mask = |v| {
         let known = st.masks.get(&v).or_else(|| st.other.get(&v));
         known.or_else(|| st.joined.get(&v)).copied()
     };
+    let mut uses: Option<Map<ir::Value, Vec<VgprUse>>> = None;
     skips.iter().all(|s| {
         let Some(tested) = mask(s.exec) else {
             return false;
@@ -474,8 +836,35 @@ pub(super) fn idle(p: &ir::Program, st: &Structured, skips: &[Skip], whole_wave:
                 ) {
                     continue;
                 }
+                if inst.name() == "v_writelane_b32" {
+                    // Hardware and `lower` ignore EXEC for `v_writelane_b32`.
+                    // A pure SGPR spill write (every read resolved via
+                    // `st.restored`, unchanged outside `s.inside`) emits no
+                    // VGPR write; any other `v_writelane_b32` runs unguarded.
+                    let pure = inst
+                        .writes
+                        .iter()
+                        .filter(|(r, _)| matches!(r, Reg::V(_)))
+                        .all(|&(_, w)| {
+                            let u = uses.get_or_insert_with(|| vgpr_uses(p));
+                            pure_spill_write(p, st, prev_p, prev_st, s, u, w)
+                        });
+                    if pure {
+                        continue;
+                    }
+                    if outside(x, Bool::TRUE) {
+                        if !whole_wave {
+                            return false;
+                        }
+                        for &(reg, _) in &inst.writes {
+                            if let Reg::V(v) = reg {
+                                written.insert(v);
+                            }
+                        }
+                    }
+                    continue;
+                }
                 if inst.read(Reg::S(EXEC)).is_none() {
-                    // (`v_writelane_b32` writes its lane whatever EXEC is)
                     if inst.writes.iter().any(|w| matches!(w.0, Reg::V(_))) {
                         return false;
                     }
@@ -601,10 +990,11 @@ fn unread_after(p: &ir::Program, st: &Structured, join: usize, written: &Vgprs) 
             for &(reg, _) in &inst.writes {
                 if let Reg::V(v) = reg {
                     match guard {
-                        None => {
+                        None if inst.name() != "v_writelane_b32" => {
                             ends[b].insert(v);
                             by.remove(&v);
                         }
+                        None => {}
                         Some(g) => {
                             by.insert(v, g);
                         }

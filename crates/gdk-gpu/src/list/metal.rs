@@ -460,8 +460,8 @@ struct ComputeWave {
     /// Deferred explicit compute barrier scope (`1=buf, 2=tex, 3=both`).
     pending_barrier_scope: u8,
     pending_barrier_flags: u64,
-    /// Concrete Metal handles for deferred resource-scoped barriers (`(handle, Option<(va, len)>)`).
-    pending_barrier_res: Vec<(Handle, Option<(u64, u64)>)>,
+    /// Concrete Metal handles for deferred resource-scoped barriers (`(handle, Option<(va, gpu, len)>)`).
+    pending_barrier_res: Vec<(Handle, Option<(u64, u64, u64)>)>,
     /// True once any global or >8-resource barrier merged into `pending_barrier_scope`.
     pending_barrier_global: bool,
     /// Explicit barrier domains already crossed inside this wave (carried
@@ -513,7 +513,7 @@ impl ComputeWave {
         self.deferred_barrier_seen = 0;
     }
 
-    fn merge_barrier_res(&mut self, res: &[(Handle, Option<(u64, u64)>)]) {
+    fn merge_barrier_res(&mut self, res: &[(Handle, Option<(u64, u64, u64)>)]) {
         if self.pending_barrier_global {
             return;
         }
@@ -523,7 +523,7 @@ impl ComputeWave {
             return;
         }
         for &item in res {
-            if !self.pending_barrier_res.iter().any(|&(h, _)| h == item.0) {
+            if !self.pending_barrier_res.iter().any(|&x| x == item) {
                 if self.pending_barrier_res.len() >= 8 {
                     self.pending_barrier_global = true;
                     self.pending_barrier_res.clear();
@@ -660,8 +660,8 @@ impl ComputeWave {
     }
 }
 
-const REC_WRAP_SETS: usize = 32;
-const REC_ROOT_SLOTS: usize = 64;
+const REC_WRAP_SETS: usize = 128;
+const REC_ROOT_SLOTS: usize = 256;
 
 #[derive(Clone, Copy)]
 struct RecWrapEntry {
@@ -779,6 +779,11 @@ fn new_recording() -> Recording {
         wave_plan: wave_plan_enabled(),
         ..Default::default()
     }
+}
+
+/// Initializes a Metal recording with an initial pipeline state from `CreateCommandList`.
+pub(super) fn recording_with_pipeline(pipeline: This) -> Recording {
+    Recording { pipeline: pipeline as usize, ..new_recording() }
 }
 
 /// Runs `f` with list `this`'s recording for state-only methods (never calls
@@ -988,7 +993,7 @@ impl Recording {
         }
         let caches = self.caches.get_or_insert_with(RecordingCaches::new);
         let stamp = caches.stamp;
-        let slot = ((va >> 4).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58) as usize;
+        let slot = ((va >> 4).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 56) as usize;
         let entry = caches.root_entries[slot];
         if entry.stamp == stamp && entry.va == va {
             return Some(entry.place);
@@ -1186,7 +1191,7 @@ impl Recording {
         self.pass.is_some() && self.pass_targets.contains(&handle)
     }
 
-    fn emit_barrier_with_res(&mut self, flags: u64, res: &[(Handle, Option<(u64, u64)>)]) {
+    fn emit_barrier_with_res(&mut self, flags: u64, res: &[(Handle, Option<(u64, u64, u64)>)]) {
         if self.pass.is_some() && flags & Stream::BARRIER_NO_INDIRECT_BIT == 0 {
             self.pass_saw_ind_barrier = true;
         }
@@ -1197,7 +1202,7 @@ impl Recording {
             }
             self.current.stream.barrier_resources(flags, &handles[..res.len()]);
             for (i, &(_, fix)) in res.iter().enumerate() {
-                if let Some((va, len)) = fix {
+                if let Some((va, _, len)) = fix {
                     self.current.stream.fix_handle(i, va, len);
                 }
             }
@@ -1412,7 +1417,40 @@ impl Recording {
         let was_active = self.wave.active;
         let conflict = self.wave.conflicts_with(&self.wave.scratch);
         let want = self.wave.pending_barrier_scope | self.wave.deferred_barrier_seen;
-        let emit_scope = want & conflict;
+        let mut emit_scope = want & conflict;
+        let mut deferred_res_skip = false;
+        // When a pending barrier names concrete handles, defer flushing it if
+        // this dispatch touches none of those handles/ranges (lets unrelated
+        // compute dispatches overlap concurrently on Apple Silicon).
+        if (emit_scope == 1 || emit_scope == 2)
+            && !self.wave.pending_barrier_global
+            && !self.wave.pending_barrier_res.is_empty()
+        {
+            if emit_scope == 2 && !self.wave.scratch.unk_tex_r && !self.wave.scratch.unk_tex_w {
+                let touches = self.wave.pending_barrier_res.iter().any(|&(h, _)| {
+                    self.wave.scratch.tex_reads.contains(&h) || self.wave.scratch.tex_writes.contains(&h)
+                });
+                if !touches {
+                    emit_scope = 0;
+                    deferred_res_skip = true;
+                }
+            } else if emit_scope == 1
+                && !self.wave.scratch.unk_buf_r
+                && !self.wave.scratch.unk_buf_w
+                && self.wave.pending_barrier_res.iter().all(|&(_, r)| r.is_some())
+            {
+                let touches = self.wave.pending_barrier_res.iter().any(|&(_, range)| {
+                    let (_, gpu, len) = range.unwrap();
+                    let end = gpu.saturating_add(len);
+                    self.wave.scratch.buf_reads.iter().any(|&(s, e)| gpu < e && s < end)
+                        || self.wave.scratch.buf_writes.iter().any(|&(s, e)| gpu < e && s < end)
+                });
+                if !touches {
+                    emit_scope = 0;
+                    deferred_res_skip = true;
+                }
+            }
+        }
         if emit_scope != 0 {
             let mut flags = self.wave.pending_barrier_flags;
             if emit_scope == 1 {
@@ -1445,11 +1483,16 @@ impl Recording {
                 // Even for NULL-resource UAV barriers, if every write in `emit_scope`
                 // has a concrete tracked Metal handle (<= 8 total), synchronize only
                 // those exact resources instead of draining the entire GPU.
-                let mut wave_res: Vec<(Handle, Option<(u64, u64)>)> = Vec::new();
+                let mut wave_res: Vec<(Handle, Option<(u64, u64, u64)>)> = Vec::new();
                 let mut exact = true;
                 if emit_scope & 1 != 0 {
                     if !self.wave.unk_buf_w && !self.wave.buf_write_handles_overflow && !self.wave.buf_write_handles.is_empty() {
-                        wave_res.extend_from_slice(&self.wave.buf_write_handles);
+                        wave_res.extend(
+                            self.wave
+                                .buf_write_handles
+                                .iter()
+                                .map(|&(h, fix)| (h, fix.map(|(va, len)| (va, 0, len)))),
+                        );
                     } else {
                         exact = false;
                     }
@@ -1480,14 +1523,14 @@ impl Recording {
                 }
                 self.wave.clear_domain(emit_scope);
             }
-        } else if self.wave.pending_barrier_scope != 0 {
+        } else if !deferred_res_skip && self.wave.pending_barrier_scope != 0 {
             // Elided explicit barrier: remember the domain crossed so any later
             // dispatch in this wave that conflicts with earlier work still gets it.
             self.wave.deferred_barrier_seen |= self.wave.pending_barrier_scope;
             self.wave.pending_barrier_scope = 0;
             self.wave.pending_barrier_flags = 0;
         }
-        if was_active && conflict == 0 {
+        if was_active && (conflict == 0 || emit_scope != 0) {
             hflags |= crate::metal::Stream::DISPATCH_NO_IMP_BARRIER_BIT;
         }
         let acc = std::mem::take(&mut self.wave.scratch);
@@ -3023,12 +3066,16 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
     let mut all_buffers = !global_barrier;
     let mut needs_compute_barrier = global_barrier;
     let mut needs_render_barrier = global_barrier;
+    let mut needs_render_vertex_barrier = global_barrier;
     if count > 0 && !barriers.is_null() {
         const BEGIN_ONLY: u32 = 1;
         const UAV: u32 = 0x8;
         // States touched by graphics/render stages (VB/CBV/IB, RTV, UAV, DSV,
-        // PSR, stream-out, indirect, resolve).
-        const RENDER_STATES: u32 = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x80 | 0x100 | 0x200 | 0x1000 | 0x2000;
+        // NON_PIXEL_SR, PSR, stream-out, indirect, resolve).
+        const RENDER_STATES: u32 = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80 | 0x100 | 0x200 | 0x1000 | 0x2000;
+        // Render consumer states that can read in pre-Fragment (Vertex/Object/Mesh/
+        // Indirect/Resolve) stages and therefore require waiting before ALL_RENDER.
+        const RENDER_PRE_FRAG_STATES: u32 = 0x1 | 0x2 | 0x8 | 0x40 | 0x100 | 0x200 | 0x1000 | 0x2000;
         // Pure read-only resource states (excluding COMMON=0, write states
         // RENDER_TARGET=0x4, UAV=0x8, DEPTH_WRITE=0x10, STREAM_OUT=0x100,
         // COPY_DEST=0x400, RESOLVE_DEST=0x1000, and raytracing AS).
@@ -3045,6 +3092,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
                 need_barrier = true;
                 needs_compute_barrier = true;
                 needs_render_barrier = true;
+                needs_render_vertex_barrier = true;
                 if b.kind == 1 || b.first.is_null() {
                     global_barrier = true;
                     if b.kind == 1 {
@@ -3078,6 +3126,9 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
             }
             if before == 0 || after == 0 || ((before & RENDER_STATES) != 0 && (after & RENDER_STATES) != 0) {
                 needs_render_barrier = true;
+                if before == 0 || after == 0 || (after & RENDER_PRE_FRAG_STATES) != 0 {
+                    needs_render_vertex_barrier = true;
+                }
             }
             if b.first.is_null() {
                 global_barrier = true;
@@ -3085,6 +3136,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
                 all_textures = false;
                 all_buffers = false;
                 needs_compute_barrier = true;
+                needs_render_vertex_barrier = true;
                 continue;
             }
             touched.push(b.first);
@@ -3172,11 +3224,13 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
             }
             if !global_barrier && !needs_render_barrier {
                 flags |= crate::metal::Stream::BARRIER_NO_RENDER_BIT;
+            } else if !global_barrier && !needs_render_vertex_barrier {
+                flags |= crate::metal::Stream::BARRIER_RENDER_FRAG_ONLY_BIT;
             }
-            let mut res_handles: Vec<(Handle, Option<(u64, u64)>)> = Vec::new();
+            let mut res_handles: Vec<(Handle, Option<(u64, u64, u64)>)> = Vec::new();
             if !global_barrier && !touched.is_empty() && touched.len() <= 8 && syncs.is_empty() {
                 let mut ok = true;
-                let mut push_handle = |h: Handle, fix: Option<(u64, u64)>| -> bool {
+                let mut push_handle = |h: Handle, fix: Option<(u64, u64, u64)>| -> bool {
                     if h == 0 {
                         return false;
                     }
@@ -3191,6 +3245,12 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
                 for &res in &touched {
                     if let Some(t) = crate::metal::texture::texture(res) {
                         if !push_handle(t.handle, None) {
+                            ok = false;
+                            break;
+                        }
+                        // A twin may first be allocated by another list before submission.
+                        // A texture-scope barrier also covers that future writable plane.
+                        if format::has_depth(t.format) && t.twin_newer().is_none() {
                             ok = false;
                             break;
                         }
@@ -3216,7 +3276,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
                         if let Some(pl) = r.translate_cached(va, len)
                             && pl.left as u64 >= len
                         {
-                            if !push_handle(pl.handle, Some((va, len))) {
+                            if !push_handle(pl.handle, Some((va, pl.gpu, len))) {
                                 ok = false;
                                 break;
                             }
@@ -3242,10 +3302,16 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
                     } else {
                         3u8
                     };
-                    r.wave.pending_barrier_scope |= scope;
-                    if !global_barrier && !needs_render_barrier {
-                        r.wave.pending_barrier_flags |= crate::metal::Stream::BARRIER_NO_RENDER_BIT;
+                    let rflags = flags
+                        & (crate::metal::Stream::BARRIER_NO_RENDER_BIT
+                            | crate::metal::Stream::BARRIER_RENDER_FRAG_ONLY_BIT);
+                    if r.wave.pending_barrier_scope == 0 {
+                        r.wave.pending_barrier_flags = rflags;
+                    } else {
+                        r.wave.pending_barrier_flags =
+                            crate::metal::Stream::merge_render_barrier_flags(r.wave.pending_barrier_flags, rflags);
                     }
+                    r.wave.pending_barrier_scope |= scope;
                     r.wave.merge_barrier_res(&res_handles);
                 }
             } else {
@@ -3325,7 +3391,10 @@ extern "system" fn barrier_groups(this: This, count: u32, groups_ptr: *const u8)
     const ACCESS_READ_ONLY: u32 = 0x1 | 0x2 | 0x4 | 0x40 | 0x80 | 0x200 | 0x800 | 0x2000 | ACCESS_NO_ACCESS;
     const SYNC_COMPUTE: u32 =
         0x1 | 0x80 | 0x100 | 0x200 | 0x800 | 0x2000 | 0x4000 | 0x0100_0000 | 0x0200_0000 | 0x0400_0000 | 0x0800_0000;
-    const SYNC_RENDER: u32 = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x2000;
+    const SYNC_RENDER: u32 = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x400 | 0x800 | 0x2000;
+    // Sync scopes that can consume in pre-Fragment stages (ALL, DRAW, IA, VS/MS,
+    // RESOLVE, EXECUTE_INDIRECT, ALL_SHADING).
+    const SYNC_RENDER_PRE_FRAG: u32 = 0x1 | 0x2 | 0x4 | 0x8 | 0x400 | 0x800 | 0x2000;
     let pure_read = |a: u32| a != 0 && (a & !ACCESS_READ_ONLY) == 0;
 
     let mut need_barrier = false;
@@ -3334,6 +3403,7 @@ extern "system" fn barrier_groups(this: This, count: u32, groups_ptr: *const u8)
     let mut all_buffers = true;
     let mut needs_compute_barrier = false;
     let mut needs_render_barrier = false;
+    let mut needs_render_vertex_barrier = false;
     let mut touched: Vec<This> = Vec::new();
     let mut syncs: Vec<(Arc<MetalTexture>, bool)> = Vec::new();
 
@@ -3365,6 +3435,7 @@ extern "system" fn barrier_groups(this: This, count: u32, groups_ptr: *const u8)
                     }
                     if (gb.sync_before & SYNC_RENDER) != 0 && (gb.sync_after & SYNC_RENDER) != 0 {
                         needs_render_barrier = true;
+                        needs_render_vertex_barrier = true;
                     }
                 }
             }
@@ -3389,11 +3460,18 @@ extern "system" fn barrier_groups(this: This, count: u32, groups_ptr: *const u8)
                     }
                     if (tb.sync_before & SYNC_RENDER) != 0 && (tb.sync_after & SYNC_RENDER) != 0 {
                         needs_render_barrier = true;
+                        if (tb.sync_after & SYNC_RENDER_PRE_FRAG) != 0
+                            || tb.access_after == 0
+                            || (tb.access_after & ACCESS_UAV) != 0
+                        {
+                            needs_render_vertex_barrier = true;
+                        }
                     }
                     if tb.resource.is_null() {
                         global_barrier = true;
                         all_textures = false;
                         needs_compute_barrier = true;
+                        needs_render_vertex_barrier = true;
                         continue;
                     }
                     touched.push(tb.resource);
@@ -3409,6 +3487,7 @@ extern "system" fn barrier_groups(this: This, count: u32, groups_ptr: *const u8)
                         global_barrier = true;
                         all_textures = false;
                         needs_compute_barrier = true;
+                        needs_render_vertex_barrier = true;
                     }
                 }
             }
@@ -3433,6 +3512,12 @@ extern "system" fn barrier_groups(this: This, count: u32, groups_ptr: *const u8)
                     }
                     if (bb.sync_before & SYNC_RENDER) != 0 && (bb.sync_after & SYNC_RENDER) != 0 {
                         needs_render_barrier = true;
+                        if (bb.sync_after & SYNC_RENDER_PRE_FRAG) != 0
+                            || bb.access_after == 0
+                            || (bb.access_after & ACCESS_UAV) != 0
+                        {
+                            needs_render_vertex_barrier = true;
+                        }
                     }
                     if !bb.resource.is_null() {
                         touched.push(bb.resource);
@@ -3445,6 +3530,7 @@ extern "system" fn barrier_groups(this: This, count: u32, groups_ptr: *const u8)
                 all_textures = false;
                 all_buffers = false;
                 needs_compute_barrier = true;
+                needs_render_vertex_barrier = true;
             }
         }
     }
@@ -3495,11 +3581,13 @@ extern "system" fn barrier_groups(this: This, count: u32, groups_ptr: *const u8)
             }
             if !global_barrier && !needs_render_barrier {
                 flags |= crate::metal::Stream::BARRIER_NO_RENDER_BIT;
+            } else if !global_barrier && !needs_render_vertex_barrier {
+                flags |= crate::metal::Stream::BARRIER_RENDER_FRAG_ONLY_BIT;
             }
-            let mut res_handles: Vec<(Handle, Option<(u64, u64)>)> = Vec::new();
+            let mut res_handles: Vec<(Handle, Option<(u64, u64, u64)>)> = Vec::new();
             if !global_barrier && !touched.is_empty() && touched.len() <= 8 && syncs.is_empty() {
                 let mut ok = true;
-                let mut push_handle = |h: Handle, fix: Option<(u64, u64)>| -> bool {
+                let mut push_handle = |h: Handle, fix: Option<(u64, u64, u64)>| -> bool {
                     if h == 0 {
                         return false;
                     }
@@ -3514,6 +3602,12 @@ extern "system" fn barrier_groups(this: This, count: u32, groups_ptr: *const u8)
                 for &res in &touched {
                     if let Some(t) = crate::metal::texture::texture(res) {
                         if !push_handle(t.handle, None) {
+                            ok = false;
+                            break;
+                        }
+                        // A twin may first be allocated by another list before submission.
+                        // A texture-scope barrier also covers that future writable plane.
+                        if format::has_depth(t.format) && t.twin_newer().is_none() {
                             ok = false;
                             break;
                         }
@@ -3539,7 +3633,7 @@ extern "system" fn barrier_groups(this: This, count: u32, groups_ptr: *const u8)
                         if let Some(pl) = r.translate_cached(va, len)
                             && pl.left as u64 >= len
                         {
-                            if !push_handle(pl.handle, Some((va, len))) {
+                            if !push_handle(pl.handle, Some((va, pl.gpu, len))) {
                                 ok = false;
                                 break;
                             }
@@ -3559,10 +3653,16 @@ extern "system" fn barrier_groups(this: This, count: u32, groups_ptr: *const u8)
             if r.wave_plan && r.wave.active && !global_barrier && syncs.is_empty() && r.pass.is_none() {
                 if needs_compute_barrier {
                     let scope = if all_textures { 2u8 } else if all_buffers { 1u8 } else { 3u8 };
-                    r.wave.pending_barrier_scope |= scope;
-                    if !needs_render_barrier {
-                        r.wave.pending_barrier_flags |= crate::metal::Stream::BARRIER_NO_RENDER_BIT;
+                    let rflags = flags
+                        & (crate::metal::Stream::BARRIER_NO_RENDER_BIT
+                            | crate::metal::Stream::BARRIER_RENDER_FRAG_ONLY_BIT);
+                    if r.wave.pending_barrier_scope == 0 {
+                        r.wave.pending_barrier_flags = rflags;
+                    } else {
+                        r.wave.pending_barrier_flags =
+                            crate::metal::Stream::merge_render_barrier_flags(r.wave.pending_barrier_flags, rflags);
                     }
+                    r.wave.pending_barrier_scope |= scope;
                     r.wave.merge_barrier_res(&res_handles);
                 }
             } else {
@@ -4434,6 +4534,10 @@ impl Recording {
         self.end_pass();
         self.flush_compute_wave();
         self.fresh(&from);
+        if is_depth {
+            self.use_depth_twin(&from, crate::metal::texture::DEPTH, false);
+            self.use_depth_twin(&to, crate::metal::texture::DEPTH, true);
+        }
         to.gpu_wrote();
         self.note_texback(dst);
         let s = &mut self.current.stream;
@@ -4692,21 +4796,29 @@ fn clear_unordered(this: This, cpu: u64, values: *const [u32; 4], float: bool, c
             Some(true) => 2,
         };
         let clear_vals = if !float && int_kind.is_none() {
-            let norm = match view_format {
-                format::mtl::R8_UNORM | format::mtl::RG8_UNORM | format::mtl::RGBA8_UNORM
-                | format::mtl::RGBA8_UNORM_SRGB | format::mtl::BGRA8_UNORM | format::mtl::BGRA8_UNORM_SRGB => Some((255.0f32, false)),
-                format::mtl::R8_SNORM | format::mtl::RG8_SNORM | format::mtl::RGBA8_SNORM => Some((127.0f32, true)),
-                format::mtl::R16_UNORM | format::mtl::RG16_UNORM | format::mtl::RGBA16_UNORM => Some((65535.0f32, false)),
-                format::mtl::R16_SNORM | format::mtl::RG16_SNORM | format::mtl::RGBA16_SNORM => Some((32767.0f32, true)),
-                format::mtl::RGB10A2_UNORM => Some((1023.0f32, false)),
-                _ => None,
-            };
-            match norm {
-                Some((den, signed)) => vals.map(|u| {
-                    let f = if signed { ((u as i32) as f32 / den).clamp(-1.0, 1.0) } else { (u as f32 / den).clamp(0.0, 1.0) };
-                    f.to_bits()
-                }),
-                None => vals.map(|u| (u as f32).to_bits()),
+            if view_format == format::mtl::RGB10A2_UNORM {
+                [
+                    ((vals[0] & 0x3ff) as f32 / 1023.0).clamp(0.0, 1.0).to_bits(),
+                    ((vals[1] & 0x3ff) as f32 / 1023.0).clamp(0.0, 1.0).to_bits(),
+                    ((vals[2] & 0x3ff) as f32 / 1023.0).clamp(0.0, 1.0).to_bits(),
+                    ((vals[3] & 0x3) as f32 / 3.0).clamp(0.0, 1.0).to_bits(),
+                ]
+            } else {
+                let norm = match view_format {
+                    format::mtl::R8_UNORM | format::mtl::RG8_UNORM | format::mtl::RGBA8_UNORM
+                    | format::mtl::RGBA8_UNORM_SRGB | format::mtl::BGRA8_UNORM | format::mtl::BGRA8_UNORM_SRGB => Some((255.0f32, false)),
+                    format::mtl::R8_SNORM | format::mtl::RG8_SNORM | format::mtl::RGBA8_SNORM => Some((127.0f32, true)),
+                    format::mtl::R16_UNORM | format::mtl::RG16_UNORM | format::mtl::RGBA16_UNORM => Some((65535.0f32, false)),
+                    format::mtl::R16_SNORM | format::mtl::RG16_SNORM | format::mtl::RGBA16_SNORM => Some((32767.0f32, true)),
+                    _ => None,
+                };
+                match norm {
+                    Some((den, signed)) => vals.map(|u| {
+                        let f = if signed { ((u as i32) as f32 / den).clamp(-1.0, 1.0) } else { (u as f32 / den).clamp(0.0, 1.0) };
+                        f.to_bits()
+                    }),
+                    None => vals.map(|u| (u as f32).to_bits()),
+                }
             }
         } else {
             vals
@@ -4771,7 +4883,7 @@ extern "system" fn write64(this: This, address: u64, value: u64, flush: u32, fla
 fn wait(this: This, wait: ValueWait) {
     let uploads = list_uploads(this);
     with_state(this, |r| {
-        if !r.current.stream.is_empty() || !r.current.after.is_empty() {
+        if !r.current.stream.is_empty() || !r.current.after.is_empty() || !r.pending_clears.is_empty() {
             r.close_with(uploads);
         }
         r.current.waits.push(wait);
@@ -5168,6 +5280,35 @@ mod tests {
             crate::metal::memory::unwrap(at(b).0 as usize, 0);
         }
         m.release(pipeline.handle);
+    }
+
+    #[test]
+    fn a_depth_write_barrier_does_not_allocate_a_writable_twin() {
+        use super::super::{ALLOCATOR_IIDS, LIST_IIDS, allocator_release, create_allocator, create_list, list_release};
+        use crate::object::S_OK;
+        if crate::metal::metal().is_none() {
+            println!("SKIPPED depth barrier allocation: no Metal bridge");
+            return;
+        }
+        let null = std::ptr::null();
+        let (mut allocator, mut list) = (null, null);
+        assert_eq!(create_allocator(null, 0, &ALLOCATOR_IIDS[0], &mut allocator), S_OK);
+        assert_eq!(create_list(null, 0, 0, allocator, null, &LIST_IIDS[1], &mut list), S_OK);
+        let res = test_texture(16, 16, 55, 1);
+        let depth = crate::metal::texture::texture(res).expect("depth texture");
+        let transition = super::super::Barrier { kind: 0, flags: 0, first: res, second: 0x10u64 << 32, last: 0x20 };
+        assert_eq!(barrier(list, 1, &transition), 0);
+        assert!(depth.twin_newer().is_none(), "an ordinary depth write-to-read transition allocated a UAV twin");
+        let enhanced = TextureBarrier {
+            sync_before: 0x20, sync_after: 0x10, access_before: 0x20, access_after: 0x80,
+            layout_before: 4, layout_after: 7, resource: res, subresources: [0; 6], flags: 0,
+        };
+        let group = BarrierGroup { kind: 1, count: 1, barriers: std::ptr::from_ref(&enhanced).cast() };
+        barrier_groups(list, 1, std::ptr::from_ref(&group).cast());
+        assert!(depth.twin_newer().is_none(), "an enhanced depth barrier allocated a UAV twin");
+        list_release(list);
+        allocator_release(allocator);
+        crate::object::release_ref(res);
     }
 
     /// Verifies blit-based depth-twin sync (twin -> depth/stencil -> twin) for

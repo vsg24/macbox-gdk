@@ -645,6 +645,15 @@ pub(crate) fn translation_build(options: gdk_shader::emit::Options) -> &'static 
         let mut h = blake3::Hasher::new();
         h.update(&key);
         h.update(b"paired waves");
+        if let Some(max_vgprs) = std::env::var("MACBOX_PAIRED_MAX_VGPRS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u16>().ok())
+        {
+            h.update(b"max vgprs");
+            h.update(&max_vgprs.to_le_bytes());
+        } else {
+            h.update(b"uncapped");
+        }
         *h.finalize().as_bytes()
     } else {
         key
@@ -672,6 +681,38 @@ pub(crate) fn translation_build(options: gdk_shader::emit::Options) -> &'static 
         let mut h = blake3::Hasher::new();
         h.update(&key);
         h.update(b"paired first");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
+    // Direct MSL emission depends on `MACBOX_METAL_FAST_IR` (nobounds) and `MACBOX_MSL_MAX_INSTS`.
+    let key = {
+        let fast_ir = std::env::var("MACBOX_METAL_FAST_IR").unwrap_or_default();
+        let max_insts = std::env::var("MACBOX_MSL_MAX_INSTS").unwrap_or_default();
+        if !fast_ir.is_empty() || !max_insts.is_empty() {
+            let mut h = blake3::Hasher::new();
+            h.update(&key);
+            h.update(b"msl_opts");
+            h.update(fast_ir.trim().as_bytes());
+            h.update(b"|");
+            h.update(max_insts.trim().as_bytes());
+            *h.finalize().as_bytes()
+        } else {
+            key
+        }
+    };
+    let key = if options.coalesce_read_misses {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"coalesce read misses");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
+    let key = if options.halves_group_skip {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"halves group skip");
         *h.finalize().as_bytes()
     } else {
         key
@@ -749,6 +790,7 @@ pub(crate) fn runtime_options() -> gdk_shader::emit::Options {
         halves_whole_wave: crate::mac_switches::whole_wave(),
         // Per program (`host_shader_with`, `MACBOX_HALVES_WHOLE_WAVE_LDS`).
         halves_whole_wave_no_lds: false,
+        halves_group_skip: crate::mac_switches::group_skip(),
         code_table_loads: crate::mac_switches::code_table_loads(),
         cross_page_reads: crate::mac_switches::cross_page_reads(),
         frame_seconds_at: None,
@@ -766,6 +808,7 @@ pub(crate) fn runtime_options() -> gdk_shader::emit::Options {
         host_read_marks: crate::marks::host_on(),
         read_marks_verify: crate::marks::read_marks() == crate::marks::ReadMarks::Verify,
         paired_waves: crate::mac_switches::paired_waves(),
+        coalesce_read_misses: crate::mac_switches::coalesce_read_misses(),
     }
 }
 
@@ -1090,12 +1133,14 @@ fn encode_host(s: &HostShader) -> Vec<u8> {
         root_srv_bytes,
         memory,
         memory_writes,
+        writes_title_memory,
         view_addresses,
         heap,
         heap_writes,
         heap_domains,
         view_marks,
         host_reads,
+        msl,
     } = s;
     let mut out = MAGIC.to_vec();
     let word = |out: &mut Vec<u8>, v: u32| out.extend(v.to_le_bytes());
@@ -1151,7 +1196,8 @@ fn encode_host(s: &HostShader) -> Vec<u8> {
             | u32::from(*heap) << 3
             | u32::from(*heap_writes) << 4
             | u32::from(*view_marks) << 5
-            | u32::from(*heap_domains & 0xf) << 6,
+            | u32::from(*heap_domains & 0xf) << 6
+            | u32::from(*writes_title_memory) << 10,
     );
     // mac (prep115): the read marks the host sets at a draw.
     word(&mut out, host_reads.len() as u32);
@@ -1160,6 +1206,17 @@ fn encode_host(s: &HostShader) -> Vec<u8> {
         for &w in program {
             word(&mut out, w);
         }
+    }
+    match msl {
+        Some((src, threads)) => {
+            word(&mut out, 1);
+            for &t in threads {
+                word(&mut out, t);
+            }
+            word(&mut out, src.len() as u32);
+            out.extend(src.as_bytes());
+        }
+        None => word(&mut out, 0),
     }
     out
 }
@@ -1240,6 +1297,17 @@ fn decode(bytes: &[u8]) -> Option<Result<HostShader, String>> {
     if stage == HwStage::Cs && heap && heap_domains == 0 {
         return None;
     }
+    let msl = match r.word()? {
+        0 => None,
+        1 => {
+            let threads = [r.word()?, r.word()?, r.word()?];
+            let len = r.word()? as usize;
+            let bytes = r.take(len)?;
+            let src = std::str::from_utf8(bytes).ok()?.to_owned();
+            Some((src, threads))
+        }
+        _ => return None,
+    };
     r.0.is_empty().then_some(Ok(HostShader {
         stage,
         dxil,
@@ -1252,12 +1320,14 @@ fn decode(bytes: &[u8]) -> Option<Result<HostShader, String>> {
         root_srv_bytes,
         memory: memory & 1 != 0,
         memory_writes: memory & 2 != 0,
+        writes_title_memory: memory & 1024 != 0,
         view_addresses: memory & 4 != 0,
         heap,
         heap_writes: memory & 16 != 0,
         heap_domains,
         view_marks: memory & 32 != 0,
         host_reads: std::sync::Arc::new(host_reads),
+        msl,
     }))
 }
 
@@ -1387,6 +1457,28 @@ mod tests {
         let on = gdk_shader::emit::Options { thread_counts: true, ..off };
         assert_ne!(translation_build(off), translation_build(on));
         assert_eq!(translation_build(off), translation_build(gdk_shader::emit::Options { thread_counts: false, ..off }));
+    }
+
+    #[test]
+    fn the_cache_keys_on_coalesce_read_misses() {
+        let off = gdk_shader::emit::Options::default();
+        let on = gdk_shader::emit::Options { coalesce_read_misses: true, ..off };
+        assert_ne!(translation_build(off), translation_build(on));
+        assert_eq!(
+            translation_build(off),
+            translation_build(gdk_shader::emit::Options { coalesce_read_misses: false, ..off })
+        );
+    }
+
+    #[test]
+    fn the_cache_keys_on_halves_group_skip() {
+        let off = gdk_shader::emit::Options::default();
+        let on = gdk_shader::emit::Options { halves_group_skip: true, ..off };
+        assert_ne!(translation_build(off), translation_build(on));
+        assert_eq!(
+            translation_build(off),
+            translation_build(gdk_shader::emit::Options { halves_group_skip: false, ..off })
+        );
     }
 
     /// Buffer loads of the code's table (`Options::code_table_loads`) change
@@ -1557,6 +1649,7 @@ mod tests {
             root_srv_bytes: vec![(1, 48), (5, 16384)],
             memory: true,
             memory_writes: true,
+            writes_title_memory: true,
             view_addresses: true,
             heap: true,
             heap_writes: true,
@@ -1564,6 +1657,7 @@ mod tests {
             view_marks: true,
             // mac (prep115): slot 3 + user dword 2, and user dword 9 >> 5.
             host_reads: std::sync::Arc::new(vec![vec![0, 3, 1, 2, 2], vec![1, 9, 0, 5, 9]]),
+            msl: None,
         }
     }
 

@@ -397,8 +397,30 @@ pub fn read_file(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
 #[cfg(windows)]
 pub use gdk_pipeline::make_dir;
 
+/// Promotes the calling macOS thread to `QOS_CLASS_USER_INTERACTIVE` (and
+/// optionally Mach real-time `THREAD_TIME_CONSTRAINT_POLICY`) via the Metal
+/// Unix bridge so real-time audio threads stay on performance cores.
+#[cfg(windows)]
+pub fn promote_current_thread_qos(realtime: bool) -> (bool, i32, i64, i64) {
+    metal::bridge::promote_current_thread_qos(realtime)
+}
+
+/// Unblocks Metal shared events and ends residency before process exit so
+/// macOS never wedges `AGXDeviceUserClient` teardown (no-op when Metal was
+/// never initialized or on non-Windows targets).
+pub fn shutdown() {
+    #[cfg(windows)]
+    metal::shutdown();
+}
+
 #[cfg(test)]
 mod read_file_tests {
+    #[test]
+    fn shutdown_is_idempotent_noop_when_uninitialized() {
+        super::shutdown();
+        super::shutdown();
+    }
+
     #[test]
     fn whole_files_come_back_unchanged() {
         let dir = tempfile::tempdir().unwrap();

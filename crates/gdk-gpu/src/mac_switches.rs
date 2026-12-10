@@ -298,6 +298,27 @@ pub(crate) fn whole_wave() -> bool {
     })
 }
 
+/// Whether `MACBOX_HALVES_WHOLE_WAVE=1` preserves non-trivial opened
+/// `s_cbranch_execz` skips as threadgroup-uniform lockstep branches instead of
+/// flattening them (`gdk_shader::emit::Options::halves_group_skip`).
+/// On by default on native Metal (`MACBOX_GPU=metal`; override with
+/// `MACBOX_HALVES_GROUP_SKIP=0`).
+pub(crate) fn group_skip() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(
+            std::env::var("MACBOX_HALVES_GROUP_SKIP").ok().as_deref(),
+            !cfg!(test) && metal_default(),
+        );
+        if on {
+            tracing::info!(
+                "MACBOX_HALVES_GROUP_SKIP=1: opened execz skips run as threadgroup-uniform lockstep branches so empty groups skip the body"
+            );
+        }
+        on
+    })
+}
+
 /// Whether multi-wave64 compute shaders (`threads > 64`, multiple of 64) run
 /// each 64-lane console wave in a single 32-thread host SIMD group (each host
 /// thread executing console lanes `n` and `n + 32`,
@@ -674,6 +695,28 @@ pub(crate) fn cross_page_reads() -> bool {
         let on = std::env::var("MACBOX_CROSS_PAGE_READS").is_ok_and(|v| v.trim() == "1");
         if on {
             tracing::info!("MACBOX_CROSS_PAGE_READS=1: a title-memory read that crosses onto the next page reads that page's copy");
+        }
+        on
+    })
+}
+
+/// Whether title-memory read-miss marks are coalesced into a single exit-time
+/// first-miss-wins flush (`gdk_shader::emit::Options::coalesce_read_misses`):
+/// on by default on native Metal (`MACBOX_COALESCE_READ_MISSES=0` disables it).
+pub(crate) fn coalesce_read_misses() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = match std::env::var("MACBOX_COALESCE_READ_MISSES")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+        {
+            Some("1") => true,
+            Some("0") => false,
+            _ => !cfg!(test) && metal_default(),
+        };
+        if on {
+            tracing::info!("coalesce_read_misses on: title-memory read-miss marks coalesced to shader exit");
         }
         on
     })

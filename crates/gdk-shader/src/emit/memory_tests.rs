@@ -161,12 +161,14 @@ fn typed_store_program(soffset: u8) -> Result<HostShader, crate::ShaderError> {
         root_srv_bytes: lowered.root_srv_bytes,
         memory: lowered.memory,
         memory_writes: lowered.memory_writes,
+        writes_title_memory: lowered.writes_title_memory,
         view_addresses: lowered.view_addresses,
         heap: lowered.heap,
         heap_writes: lowered.heap_writes,
         heap_domains: lowered.heap_domains,
         view_marks: lowered.view_marks,
         host_reads: Default::default(),
+        msl: None,
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         v.validate(&mut shader.dxil.clone())
@@ -329,12 +331,14 @@ fn program() -> HostShader {
         root_srv_bytes: l.root_srv_bytes,
         memory: l.memory,
         memory_writes: l.memory_writes,
+        writes_title_memory: l.writes_title_memory,
         view_addresses: l.view_addresses,
         heap: l.heap,
         heap_writes: l.heap_writes,
         heap_domains: l.heap_domains,
         view_marks: l.view_marks,
         host_reads: Default::default(),
+        msl: None,
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         v.validate(&mut shader.dxil.clone()).expect("DXIL validation failed");
@@ -585,12 +589,14 @@ fn root_views_read_their_copy_and_zeros_past_it() {
         root_srv_bytes: l.root_srv_bytes,
         memory: l.memory,
         memory_writes: l.memory_writes,
+        writes_title_memory: l.writes_title_memory,
         view_addresses: l.view_addresses,
         heap: l.heap,
         heap_writes: l.heap_writes,
         heap_domains: l.heap_domains,
         view_marks: l.view_marks,
         host_reads: Default::default(),
+        msl: None,
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         v.validate(&mut shader.dxil.clone()).expect("DXIL validation failed");
@@ -732,12 +738,14 @@ fn writes_through_views_mark_their_pages() {
         root_srv_bytes: l.root_srv_bytes,
         memory: l.memory,
         memory_writes: l.memory_writes,
+        writes_title_memory: l.writes_title_memory,
         view_addresses: l.view_addresses,
         heap: l.heap,
         heap_writes: l.heap_writes,
         heap_domains: l.heap_domains,
         view_marks: l.view_marks,
         host_reads: Default::default(),
+        msl: None,
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         v.validate(&mut shader.dxil.clone()).expect("DXIL validation failed");
@@ -1022,12 +1030,14 @@ fn heap_direct_texture_reads_mark_their_heap_index() {
         root_srv_bytes: l.root_srv_bytes,
         memory: l.memory,
         memory_writes: l.memory_writes,
+        writes_title_memory: l.writes_title_memory,
         view_addresses: l.view_addresses,
         heap: l.heap,
         heap_writes: l.heap_writes,
         heap_domains: l.heap_domains,
         view_marks: l.view_marks,
         host_reads: Default::default(),
+        msl: None,
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         v.validate(&mut shader.dxil.clone()).expect("DXIL validation failed");
@@ -1140,12 +1150,14 @@ fn straddling_writes_across_256mib_and_4gib_boundaries_mark_exact_pages() {
         root_srv_bytes: l.root_srv_bytes,
         memory: l.memory,
         memory_writes: l.memory_writes,
+        writes_title_memory: l.writes_title_memory,
         view_addresses: l.view_addresses,
         heap: l.heap,
         heap_writes: l.heap_writes,
         heap_domains: l.heap_domains,
         view_marks: l.view_marks,
         host_reads: Default::default(),
+        msl: None,
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         v.validate(&mut shader.dxil.clone())
@@ -1345,12 +1357,14 @@ fn early_depth_stencil_skips_occluded_read_mark_pixel_shaders() {
         root_srv_bytes: vs_lowered.root_srv_bytes,
         memory: vs_lowered.memory,
         memory_writes: vs_lowered.memory_writes,
+        writes_title_memory: vs_lowered.writes_title_memory,
         view_addresses: vs_lowered.view_addresses,
         heap: vs_lowered.heap,
         heap_writes: vs_lowered.heap_writes,
         heap_domains: vs_lowered.heap_domains,
         view_marks: vs_lowered.view_marks,
         host_reads: Default::default(),
+        msl: None,
     };
 
     let ps_words: [u32; 12] = [
@@ -1426,12 +1440,14 @@ fn early_depth_stencil_skips_occluded_read_mark_pixel_shaders() {
         root_srv_bytes: ps_lowered.root_srv_bytes,
         memory: ps_lowered.memory,
         memory_writes: ps_lowered.memory_writes,
+        writes_title_memory: ps_lowered.writes_title_memory,
         view_addresses: ps_lowered.view_addresses,
         heap: ps_lowered.heap,
         heap_writes: ps_lowered.heap_writes,
         heap_domains: ps_lowered.heap_domains,
         view_marks: ps_lowered.view_marks,
         host_reads: Default::default(),
+        msl: None,
     };
 
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
@@ -1903,12 +1919,14 @@ fn four_dwords_at_a_pointer(mac: lower::Mac) -> HostShader {
         root_srv_bytes: l.root_srv_bytes,
         memory: l.memory,
         memory_writes: l.memory_writes,
+        writes_title_memory: l.writes_title_memory,
         view_addresses: l.view_addresses,
         heap: l.heap,
         heap_writes: l.heap_writes,
         heap_domains: l.heap_domains,
         view_marks: l.view_marks,
         host_reads: Default::default(),
+        msl: None,
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         v.validate(&mut shader.dxil.clone()).expect("DXIL validation failed");

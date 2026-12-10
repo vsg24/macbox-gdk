@@ -190,7 +190,7 @@ const ARCHIVE_PHASE: &str = "MACBOX_TEST_ARCHIVE_PHASE";
 /// One phase of the archive test, in a child process with its own cache.
 #[cfg(macbox_dxc_metal)]
 fn archive_phase(phase: &str) {
-    let draw = || draw_triangle("archive phase", false, None);
+    let draw = || draw_triangle("archive phase", false, None, format::mtl::RGBA8_UNORM);
     let m = metal().expect("the child has the bridge");
     let cache = std::env::var("MACBOX_METAL_CACHE").unwrap();
     // The bridge's own folder in the cache (named for the GPU family).
@@ -394,7 +394,7 @@ const DRAW_MS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-draw-ms.d
 /// its root signature as the backend gives it, and checks every pixel took
 /// the pixel program's colour from its user data.
 #[cfg(macbox_dxc_metal)]
-fn draw_triangle(name: &str, mesh: bool, record: Option<[u32; 3]>) {
+fn draw_triangle(name: &str, mesh: bool, record: Option<[u32; 3]>, declared_format: u64) {
     use gdk_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
     let Some(m) = bridge(name) else { return };
     // The pipeline's root signature: 4 dwords of user data for the pixel
@@ -407,9 +407,9 @@ fn draw_triangle(name: &str, mesh: bool, record: Option<[u32; 3]>) {
     let first_stage = if mesh { Visibility::Mesh } else { Visibility::Vertex };
     let first = with_root_signature(if mesh { DRAW_MS } else { DRAW_VS }, &layout.for_stage(first_stage).serialize()).unwrap();
     let pixel = with_root_signature(DRAW_PS, &layout.for_stage(Visibility::Pixel).serialize()).unwrap();
-    const RGBA8_UNORM: u64 = 70;
+    use format::mtl::{RG11B10_FLOAT, RGB10A2_UNORM, RGBA8_UNORM};
     let mut targets = RenderTargets { samples: 1, topology: 3, ..Default::default() };
-    targets.colors[0] = RGBA8_UNORM;
+    targets.colors[0] = declared_format;
     targets.blend[0] = blend_word(false, [1, 0, 0], [1, 0, 0], 15);
     let program = if mesh { crate::metal::Program::Mesh(&first) } else { crate::metal::Program::Vertex(&first) };
     let pipeline = match m.render_pipeline(program, Some(&pixel), &targets, &[]) {
@@ -423,57 +423,80 @@ fn draw_triangle(name: &str, mesh: bool, record: Option<[u32; 3]>) {
     if mesh {
         assert_eq!(pipeline.threads, [1, 1, 1]);
     }
-    // Shader read, render target; shared, so the CPU reads it back.
-    let target = m
-        .texture(TextureArgs { kind: 2, format: RGBA8_UNORM, width: 64, height: 64, usage: 1 | 4, storage: 0, ..Default::default() })
-        .expect("target");
-    let colour = [0.25f32, 0.5, 0.75, 1.0];
-    let arguments: Vec<u8> = colour.iter().flat_map(|c| c.to_le_bytes()).collect();
-    let mut s = Stream::default();
-    let record_memory = Memory::new(1 << 16);
-    let mut record_wrap = None;
-    let attachment = stream::Attachment { texture: target.handle, load: 1, ..Default::default() };
-    s.pass(&[(attachment, [0.0; 4])], None, None, (64, 64), 1, 1);
-    s.render_pipeline(pipeline.handle, 0);
-    s.raster(0, 0, 0, [0.0; 3], 0);
-    s.viewports(&[[0.0, 0.0, 64.0, 64.0, 0.0, 1.0]]);
-    s.scissors(&[[0, 0, 64, 64]]);
-    s.args(stream::RenderStage::Fragment, (0, 0), &arguments);
-    const TRIANGLE: u64 = 3;
-    match (mesh, record) {
-        (true, None) => s.draw_mesh([1, 1, 1], pipeline.threads),
-        (true, Some(groups)) => {
-            record_memory.words()[..3].copy_from_slice(&groups);
-            let w = m.wrap(record_memory.at, record_memory.len).expect("wrap");
-            s.indirect(stream::Indirect::Mesh { threads: pipeline.threads }, (w.handle, 0), 12, 1, None, 1 << 20);
-            record_wrap = Some(w);
+    // Switch away from the packed pipeline's declared format and back, reusing the same PSO.
+    let attachments: &[u64] = if declared_format == RGB10A2_UNORM {
+        &[RG11B10_FLOAT, RGBA8_UNORM, RGB10A2_UNORM, RG11B10_FLOAT]
+    } else {
+        &[RGBA8_UNORM]
+    };
+    for &target_format in attachments {
+        // Shader read, render target; shared, so the CPU reads it back.
+        let target = m
+            .texture(TextureArgs { kind: 2, format: target_format, width: 64, height: 64, usage: 1 | 4, storage: 0, ..Default::default() })
+            .expect("target");
+        let colour = if declared_format == RGB10A2_UNORM { [1.0f32, 0.0, 1.0, 1.0] } else { [0.25, 0.5, 0.75, 1.0] };
+        let arguments: Vec<u8> = colour.iter().flat_map(|c| c.to_le_bytes()).collect();
+        let mut s = Stream::default();
+        let record_memory = Memory::new(1 << 16);
+        let mut record_wrap = None;
+        let attachment = stream::Attachment { texture: target.handle, load: 1, ..Default::default() };
+        s.pass(&[(attachment, [0.0; 4])], None, None, (64, 64), 1, 1);
+        s.render_pipeline(pipeline.handle, 0);
+        s.raster(0, 0, 0, [0.0; 3], 0);
+        s.viewports(&[[0.0, 0.0, 64.0, 64.0, 0.0, 1.0]]);
+        s.scissors(&[[0, 0, 64, 64]]);
+        s.args(stream::RenderStage::Fragment, (0, 0), &arguments);
+        const TRIANGLE: u64 = 3;
+        match (mesh, record) {
+            (true, None) => s.draw_mesh([1, 1, 1], pipeline.threads),
+            (true, Some(groups)) => {
+                record_memory.words()[..3].copy_from_slice(&groups);
+                let w = m.wrap(record_memory.at, record_memory.len).expect("wrap");
+                s.indirect(stream::Indirect::Mesh { threads: pipeline.threads }, (w.handle, 0), 12, 1, None, 1 << 20);
+                record_wrap = Some(w);
+            }
+            (false, _) => s.draw(TRIANGLE, 0, 3, 1, 0),
         }
-        (false, _) => s.draw(TRIANGLE, 0, 3, 1, 0),
+        s.end_pass();
+        let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
+        assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+        assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+        let mut pixels = vec![0u8; 64 * 64 * 4];
+        m.texture_region(target.handle, false, (64, 64), pixels.as_mut_ptr(), 256);
+        if declared_format == RGB10A2_UNORM {
+            let expected: u32 = match target_format {
+                RG11B10_FLOAT => (0x1e0 << 22) | 0x3c0,
+                RGB10A2_UNORM => (3 << 30) | (1023 << 20) | 1023,
+                RGBA8_UNORM => u32::from_le_bytes([255, 0, 255, 255]),
+                _ => unreachable!(),
+            };
+            assert!(pixels.chunks_exact(4).all(|p| p == expected.to_le_bytes()), "incorrect pixels for Metal format {target_format}");
+        } else {
+            let want = [64u8, 128, 191, 255];
+            let wrong = pixels.chunks(4).filter(|p| p.iter().zip(want).any(|(&a, b)| a.abs_diff(b) > 1)).count();
+            assert_eq!(wrong, 0, "{wrong} of 4096 pixels are not {want:?}; the first is {:?}", &pixels[..4]);
+        }
+        for h in [target.handle].into_iter().chain(record_wrap.map(|w| w.handle)) {
+            m.release(h);
+        }
     }
-    s.end_pass();
-    let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
-    assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
-    assert_eq!(m.errors(), 0, "a command buffer ended in an error");
-    let mut pixels = vec![0u8; 64 * 64 * 4];
-    m.texture_region(target.handle, false, (64, 64), pixels.as_mut_ptr(), 256);
-    let want = [64u8, 128, 191, 255];
-    let wrong = pixels.chunks(4).filter(|p| p.iter().zip(want).any(|(&a, b)| a.abs_diff(b) > 1)).count();
-    assert_eq!(wrong, 0, "{wrong} of 4096 pixels are not {want:?}; the first is {:?}", &pixels[..4]);
-    for h in [target.handle, pipeline.handle].into_iter().chain(record_wrap.map(|w| w.handle)) {
-        m.release(h);
-    }
+    m.release(pipeline.handle);
 }
 
 #[cfg(macbox_dxc_metal)]
 #[test]
 fn a_vertex_and_pixel_pipeline_draws_with_its_own_root_signatures() {
-    draw_triangle("a_vertex_and_pixel_pipeline_draws_with_its_own_root_signatures", false, None);
+    for format in [format::mtl::RGBA8_UNORM, format::mtl::RGB10A2_UNORM] {
+        draw_triangle("a_vertex_and_pixel_pipeline_draws_with_its_own_root_signatures", false, None, format);
+    }
 }
 
 #[cfg(macbox_dxc_metal)]
 #[test]
 fn a_mesh_and_pixel_pipeline_draws_with_its_own_root_signatures() {
-    draw_triangle("a_mesh_and_pixel_pipeline_draws_with_its_own_root_signatures", true, None);
+    for format in [format::mtl::RGBA8_UNORM, format::mtl::RGB10A2_UNORM] {
+        draw_triangle("a_mesh_and_pixel_pipeline_draws_with_its_own_root_signatures", true, None, format);
+    }
 }
 
 /// An indirect mesh record of one group in x and none in y or z draws the
@@ -482,7 +505,7 @@ fn a_mesh_and_pixel_pipeline_draws_with_its_own_root_signatures() {
 #[cfg(macbox_dxc_metal)]
 #[test]
 fn a_mesh_record_with_no_y_or_z_groups_still_runs_its_x_groups() {
-    draw_triangle("a_mesh_record_with_no_y_or_z_groups_still_runs_its_x_groups", true, Some([1, 0, 0]));
+    draw_triangle("a_mesh_record_with_no_y_or_z_groups_still_runs_its_x_groups", true, Some([1, 0, 0]), format::mtl::RGBA8_UNORM);
 }
 
 /// Mesh records of 65,535 x groups and no y or z groups each cost their
@@ -2913,4 +2936,567 @@ fn integer_render_targets_clear_to_the_closest_value() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("; "));
+}
+
+#[test]
+fn wrap_residency_toggle_round_trips_cleanly() {
+    let Some(m) = bridge("wrap_residency_toggle_round_trips_cleanly") else { return };
+    let mem = Memory::new(0x10000);
+    let w = m.wrap(mem.at.cast_const(), mem.len).expect("wrap");
+    // Remove from residency, then restore before GPU fill and verify data lands with 0 errors.
+    m.set_resident(w.handle, false);
+    m.set_resident(w.handle, true);
+    let mut s = Stream::default();
+    s.fill(w.handle, 0, 256, 0x5A);
+    let serial = m.submit(&mut s).expect("submit");
+    assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "GPU did not finish");
+    assert_eq!(m.errors(), 0, "residency toggle caused GPU errors");
+    assert_eq!(mem.words()[0], 0x5A5A_5A5A);
+    m.release(w.handle);
+}
+
+/// Verifies that a direct MSL 3.2 compute kernel (`kind == 100`) shares the
+/// exact same `K_DISPATCH` buffer(0)/buffer(1)/buffer(2) ABI as the shader
+/// converter: 24-byte view/sampler heap entries (`gpu`, `view`, `metadata`) and
+/// packed root arguments (`constants` + 8-byte GPU pointers).
+#[test]
+fn direct_msl_compute_matches_binding_abi() {
+    let Some(m) = bridge("direct_msl_compute_matches_binding_abi") else { return };
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct TestEntry {
+        gpu: u64,
+        view: u64,
+        metadata: u64,
+    }
+    let msl = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+struct MslHeapEntry {
+    ulong gpu;
+    ulong view;
+    ulong metadata;
+};
+template <typename T>
+struct MslTexSlot {
+    ulong gpu;
+    T tex;
+    ulong metadata;
+};
+struct MslSampSlot {
+    sampler samp;
+    ulong view;
+    ulong metadata;
+};
+
+kernel void main_cs(
+    const device MslHeapEntry *view_heap [[buffer(0)]],
+    const device MslHeapEntry *sampler_heap [[buffer(1)]],
+    constant uchar *root_args [[buffer(2)]],
+    uint3 tid [[thread_position_in_grid]]
+) {
+    uint i = tid.x;
+    uint tex_idx = *reinterpret_cast<constant uint*>(root_args + 0);
+    uint samp_idx = *reinterpret_cast<constant uint*>(root_args + 4);
+    uint out_idx = *reinterpret_cast<constant uint*>(root_args + 8);
+    ulong root_srv_addr = *reinterpret_cast<constant ulong*>(root_args + 64);
+
+    const device uint *root_srv = reinterpret_cast<const device uint*>(root_srv_addr);
+    texture2d<float, access::sample> tex =
+        reinterpret_cast<const device MslTexSlot<texture2d<float, access::sample>>*>(view_heap)[tex_idx].tex;
+    sampler s = reinterpret_cast<const device MslSampSlot*>(sampler_heap)[samp_idx].samp;
+    float4 c = tex.sample(s, float2(0.5f, 0.5f), level(0.0f));
+
+    MslHeapEntry out_e = view_heap[out_idx];
+    uint out_bytes = uint(out_e.metadata & 0xffffffffull);
+    if (out_e.gpu != 0 && (i * 4u + 4u) <= out_bytes) {
+        device uint *dst = reinterpret_cast<device uint*>(out_e.gpu);
+        dst[i] = as_type<uint>(c.x + c.y) + root_srv[i];
+    }
+}
+"#;
+    let pipeline = m.compute_pipeline_msl(msl, [64, 1, 1]).expect("direct MSL compute pipeline");
+    assert_eq!(pipeline.threads, [64, 1, 1]);
+
+    const RGBA32_FLOAT: u64 = 125;
+    let texture = m
+        .texture(TextureArgs { kind: 2, format: RGBA32_FLOAT, width: 4, height: 4, usage: 1, storage: 0, ..Default::default() })
+        .expect("texture");
+    let mut texels = [1.5f32; 64];
+    m.texture_region(texture.handle, true, (4, 4), texels.as_mut_ptr().cast(), 64);
+    let sampler = m
+        .sampler(SamplerArgs { min: 1, mag: 1, lod_max: u64::from(f32::MAX.to_bits()), normalized: 1, ..Default::default() })
+        .expect("sampler");
+
+    let (heap, samplers, data) = (Memory::new(1 << 16), Memory::new(1 << 16), Memory::new(1 << 20));
+    let (wh, ws, wd) = (
+        m.wrap(heap.at, heap.len).unwrap(),
+        m.wrap(samplers.at, samplers.len).unwrap(),
+        m.wrap(data.at, data.len).unwrap(),
+    );
+    let at = |offset: u64| wd.gpu + offset;
+    unsafe {
+        let views = heap.at.cast::<TestEntry>();
+        views.add(5).write(TestEntry { gpu: 0, view: texture.resource_id, metadata: 0 });
+        views.add(7).write(TestEntry { gpu: at(0x2000), view: 0, metadata: 256 });
+        samplers.at.cast::<TestEntry>().add(3).write(TestEntry { gpu: sampler.resource_id, view: 0, metadata: 0 });
+    }
+    let words = data.words();
+    for i in 0..64 {
+        words[0x8000 / 4 + i] = 11 * i as u32 + 3;
+    }
+    let mut arguments = [0u8; 80];
+    arguments[0..4].copy_from_slice(&5u32.to_le_bytes());
+    arguments[4..8].copy_from_slice(&3u32.to_le_bytes());
+    arguments[8..12].copy_from_slice(&7u32.to_le_bytes());
+    arguments[64..72].copy_from_slice(&at(0x8000).to_le_bytes());
+
+    let errors_before = m.errors();
+    let mut s = Stream::default();
+    s.dispatch(pipeline.handle, pipeline.threads, (wh.handle, ws.handle), &arguments, [1, 1, 1]);
+    let serial = m.submit(&mut s).expect("submit");
+    assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+    assert_eq!(m.errors(), errors_before, "direct MSL dispatch made GPU errors");
+
+    let base = 3.0f32.to_bits();
+    for i in 0..64u32 {
+        assert_eq!(words[0x2000 / 4 + i as usize], base + 11 * i + 3, "output {i}");
+    }
+    for h in [wh.handle, ws.handle, wd.handle, texture.handle, sampler.handle, pipeline.handle] {
+        m.release(h);
+    }
+}
+
+/// Differential GPU test: translates a real RDNA2 compute shader (`32x v_pk_fma_f16`
+/// + user data + heap SRV/UAV raw buffer load/store) through BOTH DXIL+MSC and
+/// our direct `bitcode::Module` -> MSL 3.2 emitter, runs both on the Metal GPU,
+/// and asserts bit-for-bit identical output across all 1,024 dwords.
+#[test]
+fn direct_msl_matches_dxil_converter_bit_for_bit() {
+    use gdk_shader::emit::{self, Options};
+    use gdk_shader::emit::root::{Visibility, with_root_signature};
+    use gdk_shader::native::{ComputeIo, StageIo};
+    use gdk_shader::{Container, HwStage, NativeProgram, ResourceType, RootParam, RootType, UsedResource};
+
+    let name = "direct_msl_matches_dxil_converter_bit_for_bit";
+    let Some(m) = bridge(name) else { return };
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct TestEntry {
+        gpu: u64,
+        view: u64,
+        metadata: u64,
+    }
+
+    let s_mov_b32 = |sdst: u8, src0: u32| 0xBE80_0000 | (sdst as u32) << 16 | 0x03 << 8 | src0;
+    let s_lshl_b32 = |sdst: u8, src0: u32, src1: u32| 0x8F00_0000 | (sdst as u32) << 16 | src1 << 8 | src0;
+    let vop1 = |op: u32, vdst: u8, src0: u32| 0x7E00_0000 | (vdst as u32) << 17 | op << 9 | src0;
+    let vop2 = |op: u32, vdst: u8, vsrc1: u8, src0: u32| {
+        (op << 25) | ((vdst as u32) << 17) | ((vsrc1 as u32) << 9) | src0
+    };
+    let vop3p = |op: u16, vdst: u8, src: [u16; 3]| -> [u32; 2] {
+        [
+            0xCC00_0000 | (op as u32) << 16 | (1 << 14) | u32::from(vdst),
+            (3 << 27)
+                | ((u32::from(src[2]) & 0x1FF) << 18)
+                | ((u32::from(src[1]) & 0x1FF) << 9)
+                | (u32::from(src[0]) & 0x1FF),
+        ]
+    };
+    let s_load_x4 = |sdst: u8, sbase: u8, byte_off: u32| -> [u32; 2] {
+        [
+            0x3D << 26 | 0x02 << 18 | (u32::from(sdst) << 6) | (u32::from(sbase) >> 1),
+            (125 << 25) | (byte_off & 0x001f_ffff),
+        ]
+    };
+    let mubuf = |op: u32, vaddr: u8, vdata: u8, srsrc: u8| -> [u32; 2] {
+        [
+            0xE000_0000 | (op << 18) | (1 << 12),
+            u32::from(vaddr) | (u32::from(vdata) << 8) | ((u32::from(srsrc) >> 2) << 16) | (128 << 24),
+        ]
+    };
+
+    let mut empty_dxbc = Vec::with_capacity(32);
+    empty_dxbc.extend_from_slice(b"DXBC");
+    empty_dxbc.extend_from_slice(&[0u8; 16]);
+    empty_dxbc.extend_from_slice(&1u32.to_le_bytes());
+    empty_dxbc.extend_from_slice(&32u32.to_le_bytes());
+    empty_dxbc.extend_from_slice(&0u32.to_le_bytes());
+    let container_in = Container::parse(&empty_dxbc).expect("empty dxbc");
+
+    let mut words = vec![
+        s_mov_b32(5, 0x80),
+        s_load_x4(8, 4, 0)[0],
+        s_load_x4(8, 4, 0)[1],
+        s_load_x4(12, 4, 32)[0],
+        s_load_x4(12, 4, 32)[1],
+        s_lshl_b32(20, 7, 128 + 5),
+        vop2(0x25, 1, 0, 20),
+        vop2(0x1A, 2, 1, 130),
+        mubuf(0x0c, 2, 3, 8)[0],
+        mubuf(0x0c, 2, 3, 8)[1],
+        vop1(0x001, 4, 255),
+        0x3800_3800u32,
+        vop1(0x001, 5, 256 + 3),
+    ];
+    for _ in 0..8 {
+        words.extend(vop3p(0x0E, 3, [256 + 3, 256 + 4, 256 + 5]));
+    }
+    words.extend(mubuf(0x1c, 2, 3, 12));
+    words.push(0xBF81_0000);
+
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 16,
+        layout: vec![
+            RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 0, slot: 0 },
+            RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 4, slot: 1 },
+        ],
+        used: vec![
+            UsedResource { kind: ResourceType::Srv, root: RootType::Table, table_offset_dwords: 0, lower_bound: 0, stride: 0, dwords: 4, user_data: 4, slot: 1 },
+            UsedResource { kind: ResourceType::Uav, root: RootType::Table, table_offset_dwords: 8, lower_bound: 0, stride: 0, dwords: 4, user_data: 4, slot: 1 },
+        ],
+        io: StageIo::Cs(ComputeIo { rsrc2: (7 << 1) | (1 << 7), threads: [32, 1, 1] }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let ir = gdk_shader::ir::build(&native.code, false, 16).expect("ir");
+    let st = gdk_shader::structure::structure(&ir).expect("st");
+    let res = gdk_shader::resource::track(&ir, &native.layout, HwStage::Cs, Some(&st)).expect("res");
+    let io = gdk_shader::io::raise(&ir, &native).expect("io");
+
+    let opts = Options {
+        host_wave32: true,
+        narrow_waves: true,
+        f16_host: true,
+        ..Default::default()
+    };
+    let sh = emit::emit_with(&container_in, &native, &ir, &st, &io, &res, opts).expect("emit");
+    let (msl_src, msl_threads) = sh.msl.as_ref().expect("direct MSL emitted");
+    let built = crate::pipeline::layout::layout(&[(&sh, Visibility::All)], true, true);
+    let cont = with_root_signature(&sh.dxil, &built.root.serialize()).expect("sig");
+    let dxil_pipe = match m.compute_pipeline(&cont, false) {
+        Ok(p) => p,
+        Err(e) if e.contains("MACBOX_MSC_LIB") => {
+            println!("SKIPPED {name}: {e}");
+            return;
+        }
+        Err(e) => panic!("dxil pipeline: {e}"),
+    };
+    let msl_pipe = m
+        .compute_pipeline_msl(msl_src, msl_threads.map(u64::from))
+        .unwrap_or_else(|e| panic!("direct MSL pipeline failed: {e}\n--- MSL ---\n{msl_src}"));
+
+    let (heap, samplers, data) = (Memory::new(1 << 16), Memory::new(1 << 16), Memory::new(1 << 20));
+    let (wh, ws, wd) = (
+        m.wrap(heap.at, heap.len).unwrap(),
+        m.wrap(samplers.at, samplers.len).unwrap(),
+        m.wrap(data.at, data.len).unwrap(),
+    );
+    let n = 1024usize;
+    let dwords = data.words();
+    for i in 0..n {
+        // Valid finite f16 pairs in [-2, 2].
+        let lo = 0x3400u16.wrapping_add(((i * 7) & 0x3ff) as u16);
+        let hi = 0x3800u16.wrapping_add(((i * 13) & 0x3ff) as u16);
+        dwords[i] = u32::from(lo) | (u32::from(hi) << 16);
+    }
+    let at = |off: u64| wd.gpu + off;
+    unsafe {
+        let views = heap.at.cast::<TestEntry>();
+        views.add(0).write(TestEntry { gpu: at(0), view: 0, metadata: (n * 4) as u64 });
+        views.add(1).write(TestEntry { gpu: at(0x1_0000), view: 0, metadata: (n * 4) as u64 });
+        views.add(2).write(TestEntry { gpu: at(0x2_0000), view: 0, metadata: (n * 4) as u64 });
+    }
+    let mut ud = vec![0u32; sh.user_data_dwords() as usize];
+    for u in &sh.user_data {
+        if u.slot == 1 {
+            ud[u.index as usize] = 0; // table starts at slot 0 (SRV=0, UAV=1)
+        }
+    }
+    let args_dxil: Vec<u8> = ud.iter().flat_map(|w| w.to_le_bytes()).collect();
+
+    let errors_before = m.errors();
+    let mut s = Stream::default();
+    s.dispatch(dxil_pipe.handle, dxil_pipe.threads, (wh.handle, ws.handle), &args_dxil, [(n / 32) as u32, 1, 1]);
+    s.barrier();
+    // Point slot 1 to output buffer 2 for the direct MSL dispatch.
+    let serial = m.submit(&mut s).expect("submit dxil");
+    assert!(m.wait(serial, Duration::from_secs(5)) >= serial);
+
+    unsafe {
+        heap.at.cast::<TestEntry>().add(1).write(TestEntry { gpu: at(0x2_0000), view: 0, metadata: (n * 4) as u64 });
+    }
+    let mut s2 = Stream::default();
+    s2.dispatch(msl_pipe.handle, msl_pipe.threads, (wh.handle, ws.handle), &args_dxil, [(n / 32) as u32, 1, 1]);
+    let serial2 = m.submit(&mut s2).expect("submit msl");
+    assert!(m.wait(serial2, Duration::from_secs(5)) >= serial2);
+    assert_eq!(m.errors(), errors_before, "GPU errors during differential test");
+
+    let out_dxil = &dwords[0x1_0000 / 4..0x1_0000 / 4 + n];
+    let out_msl = &dwords[0x2_0000 / 4..0x2_0000 / 4 + n];
+    assert_ne!(out_dxil[0], 0, "expected non-zero shader output");
+    for i in 0..n {
+        assert_eq!(
+            out_msl[i], out_dxil[i],
+            "mismatch at dword {i}: msl={:#010x} dxil={:#010x}",
+            out_msl[i], out_dxil[i]
+        );
+    }
+    println!("direct_msl_matches_dxil_converter_bit_for_bit: {n}/{n} dwords identical (msl={}B)", msl_src.len());
+    for h in [wh.handle, ws.handle, wd.handle, dxil_pipe.handle, msl_pipe.handle] {
+        m.release(h);
+    }
+}
+
+#[test]
+fn submit_decode_failure_reports_tag_and_keeps_bridge_healthy() {
+    let Some(m) = bridge("submit_decode_failure_reports_tag_and_keeps_bridge_healthy") else { return };
+    let bad = [
+        2u64 | (2u64 << 16),
+        1u64,
+        0xffu64 | (1u64 << 16),
+    ];
+    let fail = m.submit_words_opts_detailed(&bad, 0).expect_err("unknown opcode should fail decode");
+    assert_eq!(fail.bad, 2, "expected decode failure at word 2, got {fail:?}");
+    assert_eq!(fail.status, 0, "expected NTSTATUS 0 from bridge decode error, got {fail:?}");
+    assert_eq!(fail.tag >> 32, 0xDEAD_0001, "expected bridge decode-fail tag, got {fail:#x?}");
+    assert_eq!(fail.tag & 0xffff, 0xff, "expected failing opcode 0xff in tag, got {fail:#x?}");
+
+    // Verify submit_lock and bridge state remain healthy immediately after a failed decode.
+    let mut ok = Stream::default();
+    ok.barrier();
+    let serial = m.submit_opts_detailed(&mut ok, 0).expect("valid submit after decode failure");
+    assert!(
+        m.wait(serial, Duration::from_secs(2)) >= serial,
+        "valid submit after decode failure did not complete"
+    );
+}
+
+/// Live Metal teardown test: spawns a child process that initializes the Metal
+/// bridge, submits a trivial command buffer, invokes `crate::shutdown()` twice
+/// (idempotently), and verifies the bridge reports `residency_ended=1` and
+/// drains cleanly without wedging exit.
+#[test]
+fn shutdown_drains_and_ends_residency_idempotently() {
+    const NAME: &str = "shutdown_drains_and_ends_residency_idempotently";
+    const CHILD: &str = "MACBOX_TEST_SHUTDOWN_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        let m = metal().expect("child must have Metal bridge");
+        let buf = m.new_buffer(256).expect("new_buffer");
+        let mut s = Stream::default();
+        s.fill(buf.handle, 0, 256, 0x5a);
+        let serial = m.submit(&mut s).expect("submit");
+        assert!(m.wait(serial, Duration::from_secs(5)) >= serial);
+        m.release(buf.handle);
+        let first = m.shutdown_for_test();
+        assert_eq!(first.drained, 1, "expected clean drain: {first:?}");
+        assert!(first.events_bumped >= 1, "expected shared event bump: {first:?}");
+        assert_eq!(first.residency_ended, 1, "expected residency teardown: {first:?}");
+        // Repeated shutdown must be an idempotent no-op for residency teardown.
+        let second = m.shutdown_for_test();
+        assert_eq!(second.residency_ended, 0, "second shutdown must not re-end residency: {second:?}");
+        crate::shutdown();
+        crate::shutdown();
+        // Post-shutdown submit/wait must return immediately without stalling.
+        let mut s2 = Stream::default();
+        let after = m.submit(&mut s2).expect("post-shutdown submit");
+        assert!(m.wait(after, Duration::from_secs(1)) >= after);
+        return;
+    }
+    let Some(_m) = bridge(NAME) else { return };
+    let exe = std::env::current_exe().unwrap();
+    let out = std::process::Command::new(&exe)
+        .args(["--exact", &format!("metal::tests::{NAME}"), "--nocapture", "--test-threads=1"])
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        out.status.success() && text.contains("1 passed"),
+        "child shutdown test failed:\n{text}"
+    );
+}
+
+/// Verifies `Options::halves_group_skip` produces bit-for-bit identical output
+/// to flattened `Options::halves_walk` on real Metal hardware across all four
+/// threadgroup active-lane patterns (all active, upper-half active, wave-1
+/// only active, and all-zero EXEC fast-skip).
+#[test]
+fn halves_group_skip_matches_flattened_walk_bit_for_bit() {
+    use crate::descriptor::metal::Entry;
+    use gdk_shader::emit::{self, Options};
+    use gdk_shader::emit::root::{Visibility, with_root_signature};
+    use gdk_shader::native::{ComputeIo, StageIo};
+    use gdk_shader::{Container, HwStage, NativeProgram, ResourceType, RootParam, RootType, UsedResource};
+
+    let name = "halves_group_skip_matches_flattened_walk_bit_for_bit";
+    let Some(m) = bridge(name) else { return };
+
+    // Wave64 CS (128 threads = 2 console waves = 4 Metal SIMD32 waves):
+    //   user_data[0] = threshold T (s0), user_data[4] = descriptor table ptr (s4)
+    //   1. Store 0xDEAD0000 | tid to out[tid]
+    //   2. Save EXEC; active iff tid >= T (`v_cmpx_le_u32 exec, s0, v0`)
+    //   3. `s_cbranch_execz +5` (skip body when no lane active!)
+    //   4. Body: `v_cmp_lt_u32 vcc, 40, v0`; `s_bcnt1_i32_b64 s12, vcc` (cross-half ballot!);
+    //      `v_add_nc_u32 v1, s12, v0`; `buffer_store_dword` to out[tid]
+    //   5. Restore EXEC; `s_endpgm`
+    let s_mov_b32 = |sdst: u8, src0: u32| 0xBE80_0000 | (sdst as u32) << 16 | (0x03 << 8) | src0;
+    let s_mov_b64 = |sdst: u8, src0: u32| 0xBE80_0000 | (sdst as u32) << 16 | (0x04 << 8) | src0;
+    let s_bcnt1_b64 = |sdst: u8, src0: u32| 0xBE80_0000 | (sdst as u32) << 16 | (0x10 << 8) | src0;
+    let s_load_x4 = |sdst: u8, sbase: u8, off: u32| -> [u32; 2] {
+        [0xF408_0000 | ((sdst as u32) << 6) | ((sbase as u32) >> 1), (125u32 << 25) | off]
+    };
+    let vop2 = |op: u32, vdst: u8, vsrc1: u8, src0: u32| {
+        (op << 25) | ((vdst as u32) << 17) | ((vsrc1 as u32) << 9) | src0
+    };
+    let mubuf_store = |vaddr: u8, vdata: u8, srsrc: u8| -> [u32; 2] {
+        [
+            0xE070_1000, // buffer_store_dword offen=1 (op=0x1c << 18 = 0x700000)
+            (vaddr as u32) | ((vdata as u32) << 8) | (((srsrc as u32) >> 2) << 16) | (128 << 24),
+        ]
+    };
+    // v_cmpx_le_u32 exec, s0, v0 (VOPC op 0x53 -> 0x7DA6_0000 | vsrc1<<9 | src0)
+    // Wait: VOPC op 0xD3 (cmpx_le_u32): 0x7C00_0000 | (0xD3 << 17) | (0 << 9) | 0 = 0x7DA6_0000
+    let v_cmpx_le_u32_s0_v0 = 0x7C00_0000u32 | (0xD3u32 << 17) | (0u32 << 9) | 0u32;
+    // v_cmp_lt_u32 vcc, 40, v0 (VOPC op 0xC1 -> 0x7D82_00A8)
+    let v_cmp_lt_u32_40_v0 = 0x7D82_00A8u32;
+    // v_or_b32 v1, 0xDEAD0000, v0 (VOP2 op 0x1C, literal 0xFF)
+    let words: Vec<u32> = vec![
+        s_mov_b32(5, 0x80),                    // s5 = 0 (high dword of table ptr)
+        s_load_x4(8, 4, 0)[0],                 // s[8:11] = UAV descriptor at table+0
+        s_load_x4(8, 4, 0)[1],
+        vop2(0x1A, 2, 0, 130),                 // v2 = v0 << 2 (byte offset)
+        vop2(0x1C, 1, 0, 255),                 // v1 = 0xDEAD0000 | v0
+        0xDEAD_0000,
+        mubuf_store(2, 1, 8)[0],               // out[tid] = 0xDEAD0000 | tid
+        mubuf_store(2, 1, 8)[1],
+        s_mov_b64(2, 126),                     // s[2:3] = exec
+        v_cmpx_le_u32_s0_v0,                   // exec &= (s0 <= v0)
+        0xBF88_0005,                           // s_cbranch_execz +5 (skip body to restore)
+        v_cmp_lt_u32_40_v0,                    // vcc = (40 < v0)
+        s_bcnt1_b64(12, 106),                  // s12 = popcnt(vcc)  [cross-half ballot!]
+        vop2(0x25, 1, 0, 12),                  // v1 = s12 + v0
+        mubuf_store(2, 1, 8)[0],               // out[tid] = popcnt(vcc) + tid
+        mubuf_store(2, 1, 8)[1],
+        s_mov_b64(126, 2),                     // exec = s[2:3]
+        0xBF81_0000,                           // s_endpgm
+    ];
+
+    let mut empty_dxbc = Vec::new();
+    empty_dxbc.extend_from_slice(b"DXBC");
+    empty_dxbc.extend_from_slice(&[0u8; 16]);
+    empty_dxbc.extend_from_slice(&1u32.to_le_bytes());
+    empty_dxbc.extend_from_slice(&32u32.to_le_bytes());
+    empty_dxbc.extend_from_slice(&0u32.to_le_bytes());
+    let container_in = Container::parse(&empty_dxbc).expect("empty dxbc");
+
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: true,
+        vgprs: 16,
+        layout: vec![
+            RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 0, slot: 0 },
+            RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 4, slot: 1 },
+        ],
+        used: vec![
+            UsedResource { kind: ResourceType::Uav, root: RootType::Table, table_offset_dwords: 0, lower_bound: 0, stride: 0, dwords: 4, user_data: 4, slot: 1 },
+        ],
+        io: StageIo::Cs(ComputeIo { rsrc2: 0, threads: [128, 1, 1] }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let ir = gdk_shader::ir::build(&native.code, true, 16).expect("ir");
+    let st = gdk_shader::structure::structure(&ir).expect("st");
+    let res = gdk_shader::resource::track(&ir, &native.layout, HwStage::Cs, Some(&st)).expect("res");
+    let io = gdk_shader::io::raise(&ir, &native).expect("io");
+
+    let build_pipe = |halves_group_skip: bool| -> Option<(ComputePipeline, Vec<u8>)> {
+        let opts = Options {
+            host_wave32: true,
+            narrow_waves: true,
+            halves_exchange: true,
+            halves_walk: true,
+            halves_whole_wave: true,
+            halves_fast_first: true,
+            halves_group_skip,
+            ..Default::default()
+        };
+        let sh = emit::emit_with(&container_in, &native, &ir, &st, &io, &res, opts).expect("emit");
+        let built = crate::pipeline::layout::layout(&[(&sh, Visibility::All)], true, true);
+        let cont = with_root_signature(&sh.dxil, &built.root.serialize()).expect("sig");
+        let pipe = match m.compute_pipeline(&cont, false) {
+            Ok(p) => p,
+            Err(e) if e.contains("MACBOX_MSC_LIB") => {
+                println!("SKIPPED {name}: {e}");
+                return None;
+            }
+            Err(e) => panic!("pipeline failed (group_skip={halves_group_skip}): {e}"),
+        };
+        Some((pipe, sh.dxil))
+    };
+    let stats_before = emit::group_skip_stats();
+    let Some((p_flat, dxil_flat)) = build_pipe(false) else { return };
+    let Some((p_gs, dxil_gs)) = build_pipe(true) else { return };
+    let stats_after = emit::group_skip_stats();
+    assert_ne!(dxil_flat, dxil_gs, "group_skip must produce distinct lockstep DXIL");
+    assert_ne!(stats_before, stats_after, "group_skip must record kept branch ({stats_before} -> {stats_after})");
+
+    const N: usize = 128;
+    let heap = Memory::new(0x1_0000);
+    let wh = m.wrap(heap.at, heap.len).expect("wrap heap");
+    let out_flat = m.new_buffer(N * 4).expect("out_flat");
+    let out_gs = m.new_buffer(N * 4).expect("out_gs");
+
+    let run = |pipe: ComputePipeline, out_gpu: u64, out_cpu: usize, threshold: u32| -> Vec<u32> {
+        // SAFETY: `heap` holds at least 1 Entry and `out_cpu` holds N u32s.
+        unsafe {
+            heap.at.cast::<Entry>().write(Entry { gpu: out_gpu, view: 0, metadata: (N * 4) as u64 });
+            std::ptr::write_bytes(out_cpu as *mut u8, 0, N * 4);
+        }
+        let mut root_ud = [0u32; 16];
+        root_ud[0] = threshold;
+        let ud_bytes: &[u8] = unsafe { std::slice::from_raw_parts(root_ud.as_ptr().cast(), 64) };
+        let mut s = Stream::default();
+        s.dispatch(pipe.handle, pipe.threads, (wh.handle, 0), ud_bytes, [1, 1, 1]);
+        s.barrier();
+        let serial = m.submit(&mut s).expect("submit");
+        assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "GPU timed out for threshold={threshold}");
+        assert_eq!(m.errors(), 0, "GPU errors for threshold={threshold}");
+        // SAFETY: GPU finished writing N u32s.
+        unsafe { std::slice::from_raw_parts(out_cpu as *const u32, N) }.to_vec()
+    };
+
+    // Test all threadgroup EXEC patterns:
+    //   0   -> all 128 lanes active
+    //   30  -> mixed wave 0 (lanes 30..63 across halves) + full wave 1
+    //   45  -> lower half of wave 0 fully EXEC==0, only upper half (45..63) + wave 1 active
+    //   80  -> wave 0 fully EXEC==0, only wave 1 lanes 80..127 active
+    //   200 -> ALL 128 lanes EXEC==0 (lockstep fast-skip over body!)
+    for threshold in [0u32, 30, 45, 80, 200] {
+        let got_flat = run(p_flat, out_flat.gpu, out_flat.cpu, threshold);
+        let got_gs = run(p_gs, out_gs.gpu, out_gs.cpu, threshold);
+        assert_eq!(got_gs, got_flat, "group_skip != flattened for threshold={threshold}");
+        // Also verify against the exact console wave64 semantics!
+        for tid in 0..N as u32 {
+            let want = if tid < threshold {
+                0xDEAD_0000 | tid
+            } else {
+                let wave_base = tid & !63;
+                let active_gt_40 = (wave_base..wave_base + 64)
+                    .filter(|&l| l >= threshold && l > 40)
+                    .count() as u32;
+                active_gt_40 + tid
+            };
+            assert_eq!(got_gs[tid as usize], want, "wrong console semantics at threshold={threshold} tid={tid}");
+        }
+    }
+    for h in [wh.handle, out_flat.handle, out_gs.handle, p_flat.handle, p_gs.handle] {
+        m.release(h);
+    }
 }

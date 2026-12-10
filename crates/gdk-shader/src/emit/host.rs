@@ -963,12 +963,14 @@ fn fmad_probe() -> Result<HostShader, crate::ShaderError> {
         root_srv_bytes: lowered.root_srv_bytes,
         memory: lowered.memory,
         memory_writes: lowered.memory_writes,
+        writes_title_memory: lowered.writes_title_memory,
         view_addresses: lowered.view_addresses,
         heap: lowered.heap,
         heap_writes: lowered.heap_writes,
         heap_domains: lowered.heap_domains,
         view_marks: lowered.view_marks,
         host_reads: Default::default(),
+        msl: None,
     })
 }
 
@@ -1065,12 +1067,14 @@ fn stub(pixel: bool, outputs: Vec<SigElement>) -> HostShader {
         root_srv_bytes: Vec::new(),
         memory: false,
         memory_writes: false,
+        writes_title_memory: false,
         view_addresses: false,
         heap: false,
         heap_writes: false,
         heap_domains: 0,
         view_marks: false,
         host_reads: Default::default(),
+        msl: None,
     }
 }
 

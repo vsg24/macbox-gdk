@@ -120,12 +120,14 @@ fn build_wave(words: &[u32], wave64: bool) -> Result<HostShader, crate::ShaderEr
         root_srv_bytes: lowered.root_srv_bytes,
         memory: lowered.memory,
         memory_writes: lowered.memory_writes,
+        writes_title_memory: lowered.writes_title_memory,
         view_addresses: lowered.view_addresses,
         heap: lowered.heap,
         heap_writes: lowered.heap_writes,
         heap_domains: lowered.heap_domains,
         view_marks: lowered.view_marks,
         host_reads: Default::default(),
+        msl: None,
     })
 }
 
@@ -965,12 +967,14 @@ fn pops_wait_loop_exits_immediately_for_inactive_lanes() {
             root_srv_bytes: l.root_srv_bytes,
             memory: l.memory,
             memory_writes: l.memory_writes,
+            writes_title_memory: l.writes_title_memory,
             view_addresses: l.view_addresses,
             heap: l.heap,
             heap_writes: l.heap_writes,
             heap_domains: l.heap_domains,
             view_marks: false,
             host_reads: Default::default(),
+            msl: None,
         }
     };
 

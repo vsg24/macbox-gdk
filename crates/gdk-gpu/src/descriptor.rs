@@ -318,6 +318,15 @@ static METAL_SYNC_CHANGED_SLOTS: AtomicU64 = AtomicU64::new(0);
 static METAL_SYNC_CHANGED_NS: AtomicU64 = AtomicU64::new(0);
 #[cfg(windows)]
 static METAL_SYNC_KINDS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+#[cfg(windows)]
+static METAL_MISS_REASONS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+#[cfg(windows)]
+pub(crate) fn note_metal_miss_reason(reason: usize) {
+    if let Some(c) = METAL_MISS_REASONS.get(reason) {
+        c.fetch_add(1, Ordering::Relaxed);
+    }
+}
 
 #[cfg(windows)]
 pub(crate) fn note_metal_sync_detail(scanned: u64, changed: u64, changed_ns: u64) {
@@ -362,8 +371,10 @@ pub(crate) fn take_metal_sync_stats(frames: f64) -> String {
     let changed_slots = METAL_SYNC_CHANGED_SLOTS.swap(0, Ordering::Relaxed) as f64 / f;
     let [clr, cbv, plc, vhit, phit, miss] =
         METAL_SYNC_KINDS.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / f);
+    let [m_cold, m_tb, m_va, m_unc] =
+        METAL_MISS_REASONS.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / f);
     format!(
-        "calls={calls:.1} dirty={dirty:.1} take={take:.2}ms vq={vq:.2}ms ranges={ranges:.2}ms(chg={changed_ms:.2}ms clr={clr:.0} cbv={cbv:.0} plc={plc:.0} vhit={vhit:.0} phit={phit:.0} miss={miss:.0}) forgot={forgot:.2}ms scan={scan_slots:.0} chg={changed_slots:.0}"
+        "calls={calls:.1} dirty={dirty:.1} take={take:.2}ms vq={vq:.2}ms ranges={ranges:.2}ms(chg={changed_ms:.2}ms clr={clr:.0} cbv={cbv:.0} plc={plc:.0} vhit={vhit:.0} phit={phit:.0} miss={miss:.0}[c={m_cold:.0} tb={m_tb:.0} va={m_va:.0} u={m_unc:.0}]) forgot={forgot:.2}ms scan={scan_slots:.0} chg={changed_slots:.0}"
     )
 }
 
@@ -2163,8 +2174,11 @@ pub(crate) mod tests {
         let at = |k: u64| slots.as_ptr() as u64 + k * 32;
         // SAFETY: the slots above, 32 bytes each.
         let words = |handle: u64| unsafe { (handle as *const [u32; 3]).read_unaligned() };
-        let resource: [u32; 14] = std::array::from_fn(|k| 0x5ee2_0000 + k as u32);
+        // Padding words are zeroed by `inline::shape_of`.
+        let mut resource: [u32; 14] = std::array::from_fn(|k| 0x5ee2_0000 + k as u32);
+        (resource[1], resource[13]) = (0, 0);
         let mut desc: [u32; 16] = std::array::from_fn(|k| 0x7a72_0000 + k as u32);
+        desc[3] = 0;
         let mine = |v: &View| match v {
             View::Constant(address, _) => (0x6_2000_0000..0x6_3000_0000).contains(address),
             View::Placed(_, r, _) => *r == resource,

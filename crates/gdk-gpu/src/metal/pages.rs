@@ -283,8 +283,10 @@ static OWNERS: Mutex<Owners> = Mutex::new(Owners {
 /// The bytes of a window made for a root address outside buffers, as the
 /// D3D12 path's (`crate::shadow`, loose windows).
 const WINDOW: u64 = 4 << 20;
+const FOUR_GIB: u64 = 1 << 32;
+const MIN_PROACTIVE_WRAP: u64 = 4 << 20;
 const MAX_PROACTIVE_WRAP: u64 = 128 << 20;
-const MAX_CONTIGUOUS_WALK: u64 = 16 << 20;
+const MAX_CONTIGUOUS_WALK: u64 = 64 << 20;
 const HUGE_WRAP_CHUNK: u64 = 16 << 20;
 
 fn owners() -> std::sync::MutexGuard<'static, Owners> {
@@ -583,6 +585,14 @@ pub(crate) fn added(va: u64, len: u64, gpu: u64) -> Option<u32> {
         if o.owner(entry) >> 32 < u64::from(bytes) {
             o.own(entry, Some((id, bytes)));
         }
+    }
+    if (FOUR_GIB..TOP).contains(&va)
+        && len >= MIN_PROACTIVE_WRAP
+        && let Some(Some(mut n)) = o.ids.get(id as usize).copied()
+    {
+        n.covered = true;
+        o.ids[id as usize] = Some(n);
+        o.cover(n.va, n.len, 1);
     }
     Some(id)
 }
@@ -1177,7 +1187,7 @@ mod tests {
     }
 
     #[test]
-    fn added_keeps_large_high_va_wrap_unexposed_until_used_and_unmaps_cleanly() {
+    fn added_proactively_covers_large_high_va_wrap_and_unmaps_cleanly() {
         let va1 = 0x87_0000_0000u64;
         let len1 = 16u64 << 20;
         let va2 = 0x88_0000_0000u64;
@@ -1185,27 +1195,35 @@ mod tests {
         let id1 = added(va1, len1, 0x40_0000_0000).expect("16 MiB wrap");
         let id2 = added(va2, len2, 0x50_0000_0000).expect("192 MiB wrap");
 
-        // Untouched wraps stay unexposed so unmapping them avoids GPU waits.
-        assert!(!is_page_covered(va1));
-        assert!(!is_page_covered(va2));
-        let (live1, exp1) = unmap(id1, va1, len1, |_, _| None);
-        assert!(live1 && !exp1);
-        free_ids(&[id1]);
+        assert!(is_range_covered(va1, len1));
+        assert!(is_range_covered(va2, len2));
+        {
+            let o = owners();
+            assert!(o.covered_at(va1));
+            assert!(o.covered_at(va1 + len1 - (1 << PAGE_SHIFT)));
+            assert_eq!(o.named_at(va1), Some((id1, va1)));
+            assert!(o.covered_at(va2));
+            assert!(o.covered_at(va2 + (96 << 20)));
+            assert!(o.covered_at(va2 + len2 - (1 << PAGE_SHIFT)));
+            assert_eq!(o.named_at(va2 + (96 << 20)), Some((id2, va2)));
+        }
 
-        // Reactive coverage exposes only the requested chunks and cleans up on unmap.
+        // Calling name_holding on a proactively covered huge wrap must not double-cover via huge_spans.
         name_holding(va2, 48 << 20);
-        assert!(is_range_covered(va2, 48 << 20));
-        assert!(!is_page_covered(va2 + (96 << 20)));
 
+        let (live1, exp1) = unmap(id1, va1, len1, |_, _| None);
         let (live2, exp2) = unmap(id2, va2, len2, |_, _| None);
+        assert!(live1 && exp1);
         assert!(live2 && exp2);
-        free_ids(&[id2]);
+        free_ids(&[id1, id2]);
 
         let o = owners();
         for addr in [
+            va1,
+            va1 + (8 << 20),
+            va1 + len1 - (1 << PAGE_SHIFT),
             va2,
             va2 + (16 << 20),
-            va2 + (32 << 20),
             va2 + (96 << 20),
             va2 + len2 - (1 << PAGE_SHIFT),
         ] {

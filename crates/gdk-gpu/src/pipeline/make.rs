@@ -489,9 +489,9 @@ fn queue(p: Arc<Pending>, now: bool) {
             );
             screen::WORKERS
         } else {
-            // Below-normal background workers yield automatically to gameplay threads,
-            // so on Metal scale up to all free cores (n - 1, capped at 16) for fast async shader compiles.
-            // `MACBOX_PIPELINE_WORKERS` optionally overrides the worker count.
+            // Below-normal background workers yield automatically to gameplay threads.
+            // On <=12 GiB Metal working sets (16-18 GiB Macs), cap concurrency to 4
+            // (or MACBOX_PIPELINE_WORKERS) to avoid 1+ GiB parallel compiler RAM spikes.
             let env_workers = std::env::var("MACBOX_PIPELINE_WORKERS")
                 .ok()
                 .and_then(|v| v.trim().parse::<usize>().ok())
@@ -499,7 +499,20 @@ fn queue(p: Arc<Pending>, now: bool) {
             if let Some(n) = env_workers {
                 n.clamp(1, 16)
             } else {
-                let max_workers = if crate::metal::on() { 16 } else { 8 };
+                #[cfg(windows)]
+                let low_mem_metal = crate::metal::on() && {
+                    let ws = crate::metal::working_set();
+                    ws > 0 && ws <= (12 << 30)
+                };
+                #[cfg(not(windows))]
+                let low_mem_metal = false;
+                let max_workers = if low_mem_metal {
+                    4
+                } else if crate::metal::on() {
+                    16
+                } else {
+                    8
+                };
                 std::thread::available_parallelism().map_or(2, |n| {
                     let want = if crate::metal::on() { n.get().saturating_sub(1) } else { n.get() * 2 / 3 };
                     want.clamp(2, max_workers)
