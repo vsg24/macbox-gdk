@@ -2740,6 +2740,8 @@ fn metalfx_frame_interpolator_keeps_a_thin_line_next_to_moving_geometry() {
     const OH: u32 = IH * 2;
     const LINE_X: u32 = 70;
     const MOVE: u32 = 16;
+    const SPLIT_Y: u32 = OH / 2;
+    let wire_x = |y: u32| 116 + (y - SPLIT_Y) / 4;
     let make = |w: u32, h: u32, format, usage| {
         m.texture(TextureArgs {
             kind: texture::kind::TWO,
@@ -2772,14 +2774,25 @@ fn metalfx_frame_interpolator_keeps_a_thin_line_next_to_moving_geometry() {
 
     // The line stays still while a nearer block approaches from the right.
     // Even at the midpoint the block is clear of the line.
-    for (buf, block_x) in [(&p_upload, LINE_X + 1 + MOVE), (&c_upload, LINE_X + 1)] {
+    for (buf, block_x, current) in [(&p_upload, LINE_X + 1 + MOVE, false), (&c_upload, LINE_X + 1, true)] {
         // SAFETY: the upload buffer was just allocated with c_size bytes.
         let pixels = unsafe { std::slice::from_raw_parts_mut(buf.cpu as *mut [u8; 4], (OW * OH) as usize) };
         for (i, pixel) in pixels.iter_mut().enumerate() {
-            let x = i as u32 % OW / 2;
-            *pixel = if x == LINE_X {
+            let x = i as u32 % OW;
+            let y = i as u32 / OW;
+            *pixel = if y >= SPLIT_Y {
+                // A partially covered one-pixel line with staggered gaps.
+                // It moves horizontally by one input pixel between frames.
+                let gap_width = if y < 3 * OH / 4 { 3 } else { 6 };
+                if x == wire_x(y) + 2 * u32::from(current) && (y / gap_width).is_multiple_of(2) == current {
+                    let shade = (y % 4) as u8 * 12;
+                    [40 + shade, 46 + shade, 54 + shade, 255]
+                } else {
+                    [196, 204, 212, 255]
+                }
+            } else if x / 2 == LINE_X {
                 [8, 240, 240, 255]
-            } else if (block_x..block_x + 24).contains(&x) {
+            } else if (block_x..block_x + 24).contains(&(x / 2)) {
                 [200, 16, 16, 255]
             } else {
                 [8, 8, 8, 255]
@@ -2791,6 +2804,11 @@ fn metalfx_frame_interpolator_keeps_a_thin_line_next_to_moving_geometry() {
     let vectors = unsafe { std::slice::from_raw_parts_mut(m_upload.cpu as *mut [u16; 2], (IW * IH) as usize) };
     for (i, (d, mv)) in depths.iter_mut().zip(vectors.iter_mut()).enumerate() {
         let x = i as u32 % IW;
+        if i as u32 / IW >= SPLIT_Y / 2 {
+            *d = 0.02;
+            *mv = [fg_f32_to_f16(-1.0), 0];
+            continue;
+        }
         let block = (LINE_X + 1..LINE_X + 25).contains(&x);
         *d = if block { 0.4 } else if x == LINE_X { 0.08 } else { 0.02 };
         *mv = [if block { fg_f32_to_f16(MOVE as f32) } else { 0 }, 0];
@@ -2834,12 +2852,19 @@ fn metalfx_frame_interpolator_keeps_a_thin_line_next_to_moving_geometry() {
 
     // SAFETY: the download has completed.
     let pixels = unsafe { std::slice::from_raw_parts(readback.cpu as *const [u8; 4], (OW * OH) as usize) };
-    let middle_rows = 32..OH - 32;
+    let middle_rows = 16..SPLIT_Y - 16;
     let retained = middle_rows.clone().filter(|y| {
         let line = (y * OW + LINE_X * 2) as usize;
         pixels[line..line + 2].iter().any(|pixel| pixel[1] > 170)
     }).count();
     assert_eq!(retained, middle_rows.len(), "stationary line was pulled toward the nearer moving block");
+
+    let wire_rows = SPLIT_Y + 12..OH - 12;
+    let gaps = wire_rows.filter(|&y| {
+        let midpoint = (y * OW + wire_x(y) + 1) as usize;
+        pixels[midpoint][1] > 110
+    }).count();
+    assert!(gaps <= 2, "sloping line broke up in {gaps} rows at the interpolated midpoint");
 
     for h in [prev.handle, curr.handle, out.handle, depth.handle, motion.handle,
         p_upload.handle, c_upload.handle, d_upload.handle, m_upload.handle, readback.handle] {

@@ -2350,8 +2350,9 @@ static int fg_detail_format(MTLPixelFormat format)
         || format == MTLPixelFormatRGBA16Float;
 }
 
-// Restore narrow contrast features where the rendered frames agree after
-// motion alignment. MetalFX can erase these even with valid input motion.
+// Restore narrow contrast features after motion alignment. For a dark line
+// with intermittent coverage, also accept a gap when the other frame still
+// shows the same line on both sides of it.
 static void fg_restore_detail(
     id<MTLCommandBuffer> cb, id<MTLTexture> cur, id<MTLTexture> prev, id<MTLTexture> motion,
     id<MTLTexture> out, float mv_sx, float mv_sy)
@@ -2377,6 +2378,35 @@ static void fg_restore_detail(
             @"    float b = mid - luminance(image.sample(linear_color, uv + step).rgb);\n"
             @"    return (a > 0.08f && b > 0.08f) || (a < -0.08f && b < -0.08f);\n"
             @"}\n"
+            @"static inline bool dark_line_near(\n"
+            @"    texture2d<float> image, float2 uv, float2 normal, float background_luma, int radius) {\n"
+            @"    for (int i = -radius; i <= radius; i++) {\n"
+            @"        float2 at = uv + 0.5f * float(i) * normal;\n"
+            @"        float mid = luminance(image.sample(linear_color, at).rgb);\n"
+            @"        if (background_luma - mid < 0.05f) continue;\n"
+            @"        float left = luminance(image.sample(linear_color, at - normal).rgb);\n"
+            @"        float right = luminance(image.sample(linear_color, at + normal).rgb);\n"
+            @"        if (min(left, right) - mid >= 0.05f) return true;\n"
+            @"    }\n"
+            @"    return false;\n"
+            @"}\n"
+            @"static inline bool line_continues(\n"
+            @"    texture2d<float> image, float2 uv, float2 normal, float2 tangent, float background_luma) {\n"
+            @"    return dark_line_near(image, uv + tangent, normal, background_luma, 1)\n"
+            @"        || dark_line_near(image, uv + 2.0f * tangent, normal, background_luma, 2);\n"
+            @"}\n"
+            @"static inline bool line_gap(\n"
+            @"    texture2d<float> visible, float2 v, float line_luma,\n"
+            @"    texture2d<float> missing, float2 m, float3 gap_color, float2 normal, float2 tangent) {\n"
+            @"    float3 left = visible.sample(linear_color, v - normal).rgb;\n"
+            @"    float3 right = visible.sample(linear_color, v + normal).rgb;\n"
+            @"    float3 background = 0.5f * (left + right);\n"
+            @"    if (any(abs(left - right) > 0.08f) || any(abs(gap_color - background) > 0.08f)) return false;\n"
+            @"    if (min(luminance(left), luminance(right)) - line_luma < 0.06f) return false;\n"
+            @"    float background_luma = luminance(background);\n"
+            @"    return line_continues(missing, m, normal, -tangent, background_luma)\n"
+            @"        && line_continues(missing, m, normal, tangent, background_luma);\n"
+            @"}\n"
             @"kernel void fg_detail(texture2d<float> cur [[texture(0)]], texture2d<float> prev [[texture(1)]],\n"
             @"    texture2d<float, access::read> motion [[texture(2)]],\n"
             @"    texture2d<float, access::write> out [[texture(3)]],\n"
@@ -2392,16 +2422,28 @@ static void fg_restore_detail(
             @"    if (any(cur_uv < radius) || any(cur_uv > 1.0f - radius)\n"
             @"        || any(prev_uv < radius) || any(prev_uv > 1.0f - radius)) return;\n"
             @"    float4 a = cur.sample(linear_color, cur_uv);\n"
-            @"    float luma_a = luminance(a.rgb);\n"
-            @"    float2 dx = float2(radius.x, 0.0f), dy = float2(0.0f, radius.y);\n"
-            @"    bool line_x = line(cur, cur_uv, luma_a, dx);\n"
-            @"    bool line_y = line(cur, cur_uv, luma_a, dy);\n"
-            @"    if (!line_x && !line_y) return;\n"
             @"    float4 b = prev.sample(linear_color, prev_uv);\n"
-            @"    if (any(abs(a.rgb - b.rgb) > 0.08f)) return;\n"
+            @"    float luma_a = luminance(a.rgb);\n"
             @"    float luma_b = luminance(b.rgb);\n"
-            @"    if ((line_x && line(prev, prev_uv, luma_b, dx)) || (line_y && line(prev, prev_uv, luma_b, dy)))\n"
-            @"        out.write((a + b) * 0.5f, p);\n"
+            @"    float2 dx = float2(radius.x, 0.0f), dy = float2(0.0f, radius.y);\n"
+            @"    if (all(abs(a.rgb - b.rgb) <= 0.08f)) {\n"
+            @"        if ((line(cur, cur_uv, luma_a, dx) && line(prev, prev_uv, luma_b, dx))\n"
+            @"            || (line(cur, cur_uv, luma_a, dy) && line(prev, prev_uv, luma_b, dy)))\n"
+            @"            out.write((a + b) * 0.5f, p);\n"
+            @"        return;\n"
+            @"    }\n"
+            @"    float2 limit = 3.0f * radius;\n"
+            @"    if (abs(luma_a - luma_b) < 0.06f || any(cur_uv < limit) || any(cur_uv > 1.0f - limit)\n"
+            @"        || any(prev_uv < limit) || any(prev_uv > 1.0f - limit)) return;\n"
+            @"    if (luma_a < luma_b) {\n"
+            @"        if (line_gap(cur, cur_uv, luma_a, prev, prev_uv, b.rgb, dx, 1.5f * dy)\n"
+            @"            || line_gap(cur, cur_uv, luma_a, prev, prev_uv, b.rgb, dy, 1.5f * dx))\n"
+            @"            out.write(a, p);\n"
+            @"    } else {\n"
+            @"        if (line_gap(prev, prev_uv, luma_b, cur, cur_uv, a.rgb, dx, 1.5f * dy)\n"
+            @"            || line_gap(prev, prev_uv, luma_b, cur, cur_uv, a.rgb, dy, 1.5f * dx))\n"
+            @"            out.write(b, p);\n"
+            @"    }\n"
             @"}\n";
         NSError *err = nil;
         id<MTLLibrary> library = [device newLibraryWithSource:source options:nil error:&err];
