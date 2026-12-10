@@ -198,6 +198,9 @@ for var in MACBOX_GAME_DIR MACBOX_CACHE_DIR MACBOX_DATA_DIR MACBOX_FIDELITYFX_DI
     fi
 done
 
+# Reclaim abandoned archives before the release build needs disk space.
+sh tools/macos/prune-metal-caches.sh || true
+
 if [ "${MACBOX_DIAGNOSTICS:-0}" = 1 ]; then
     cargo build --quiet --release -p gdk-run --features diagnostics --target "$TARGET"
 else
