@@ -254,6 +254,10 @@ struct MouseInput {
 }
 
 impl MouseInput {
+    fn active(self) -> bool {
+        self.captured && (self.buttons != 0 || self.pad.buttons != 0 || self.dx.hypot(self.dy) >= 0.5)
+    }
+
     fn key_held(self, key: u8) -> bool {
         let mask = match key {
             1 => 1, 2 => 2, 4 => 4, 5 => 8, 6 => 16, _ => 0,
@@ -282,6 +286,9 @@ struct KeyboardMouse {
 #[cfg(any(windows, test))]
 const DEFAULT_MOUSE_SENS: f64 = 0.025;
 
+#[cfg(any(windows, test))]
+const DEFAULT_PC_MOUSE_SENS: f64 = 1.5;
+
 /// Default radial deadzone compensation for mouse-to-right-stick (`MACBOX_MOUSE_DEADZONE`).
 #[cfg(any(windows, test))]
 const DEFAULT_MOUSE_DEADZONE: f64 = 0.16;
@@ -289,6 +296,17 @@ const DEFAULT_MOUSE_DEADZONE: f64 = 0.16;
 /// Reference mouse velocity (px/s) that maps to full `1.0` stick deflection at `sens = 1.0`.
 #[cfg(any(windows, test))]
 const MOUSE_FULL_SPEED_PX_PER_SEC: f64 = 700.0;
+
+#[cfg(any(windows, test))]
+fn smooth_mouse_velocity(previous: [f64; 2], delta: [f64; 2], dt: f64, pc: bool) -> [f64; 2] {
+    // Keep motion visible across polls without the legacy filter's 25 ms lag.
+    let time_constant = if pc { 0.012 } else { 0.025 };
+    let alpha = -(-dt / time_constant).exp_m1();
+    let [x, y] = std::array::from_fn(|axis| {
+        previous[axis] * (1.0 - alpha) + delta[axis] / dt * alpha
+    });
+    if x.hypot(y) < 2.0 { [0.0, 0.0] } else { [x, y] }
+}
 
 /// Converts relative mouse delta `(dx, dy)` into right-stick axes `[-1, 1]`
 /// (mouse up = negative `dy` = positive `right_y`, matching `I - K`).
@@ -830,8 +848,11 @@ impl State {
 
     fn latch_stand_in(&mut self, pad: Option<PadState>, mapping: (Seat, bool), now: u64) -> Option<PadState> {
         if self.last_mapping != mapping {
+            let source_changed = self.last_mapping.1 != mapping.1;
             self.last_mapping = mapping;
-            if let Some(pad) = pad {
+            if source_changed {
+                self.mac.reset_stand_in(now);
+            } else if let Some(pad) = pad {
                 self.mac.reset_stand_in_triggers(pad);
             }
         }
@@ -855,23 +876,21 @@ impl State {
             let _ = self.mac.latch(slot, None, now);
             self.update(devices, slot, None, now, &mut events);
         }
-        let pad_only = match input.controls.as_ref().map(|settings| settings.mode) {
+        let mode = input.controls.as_ref().map(|settings| settings.mode);
+        let pad_only = match mode {
             Some(controls::Mode::Pad) => true,
-            Some(controls::Mode::Auto) => self.handoff.pad_active(&pads, now),
+            Some(controls::Mode::Auto) => {
+                let active = !input.keys.is_empty() || input.mouse.active() || !scripted.is_empty();
+                self.handoff.pad_active(&pads, active, now)
+            }
             _ => false,
         };
-        #[cfg(windows)]
-        controls::PAD_ACTIVE.store(pad_only, Ordering::Relaxed);
-        let base = if pad_only {
+        let merged = if pad_only {
             self.drag = controls::Drag::default();
-            PadState::default()
+            mac::one_pad(PadState::default(), &pads)
         } else {
-            self.map_keyboard_mouse(&input, scripted, now)
-        };
-        let merged = if !pad_only && input.controls.as_ref().is_some_and(|s| s.mode == controls::Mode::Auto) {
-            base
-        } else {
-            mac::one_pad(base, &pads)
+            let base = self.map_keyboard_mouse(&input, scripted, now);
+            if mode.is_some() { base } else { mac::one_pad(base, &pads) }
         };
         let pad = self.latch_stand_in(Some(merged), (input.seat, pad_only), now);
         let keys = if pad_only { Vec::new() } else { input.keys };
@@ -1591,10 +1610,8 @@ mod host {
         last_pos: Option<(i32, i32)>,
         wheel: u32,
         last_wheel: u32,
-        /// Smoothed mouse velocity in px/sec (25 ms EMA) so 8 ms polls never
-        /// discard mouse motion between lower-FPS game frames.
-        vx: f64,
-        vy: f64,
+        /// Smoothed mouse velocity in px/sec carries motion between host polls.
+        velocity: [f64; 2],
         last_poll: Option<Instant>,
     }
 
@@ -1631,7 +1648,7 @@ mod host {
                             v.clamp(0.1, 8.0)
                         }
                     })
-                    .unwrap_or(1.0)
+                    .unwrap_or_else(|| if pc_keymap_enabled() { DEFAULT_PC_MOUSE_SENS } else { 1.0 })
             })
         }
 
@@ -1653,26 +1670,18 @@ mod host {
                 .last_poll
                 .map_or(0.008, |prev| now.duration_since(prev).as_secs_f64().clamp(0.001, 0.1));
             self.last_poll = Some(now);
-            let inst_vx = dx / dt;
-            let inst_vy = dy / dt;
-            // 25 ms exponential smoothing time constant: keeps mouse motion
-            // continuous across 8 ms host polls and 20-60 FPS game frames.
-            let alpha = 1.0 - (-dt / 0.025).exp();
-            self.vx = self.vx * (1.0 - alpha) + inst_vx * alpha;
-            self.vy = self.vy * (1.0 - alpha) + inst_vy * alpha;
-            if self.vx.hypot(self.vy) < 2.0 {
-                self.vx = 0.0;
-                self.vy = 0.0;
-            }
+            self.velocity = smooth_mouse_velocity(self.velocity, [dx, dy], dt, settings.is_some());
             let sensitivity = settings.and_then(|s| s.sensitivity).filter(|_| std::env::var_os("MACBOX_MOUSE_SENS").is_none()).unwrap_or_else(Self::sensitivity);
             let deadzone = settings.and_then(|s| s.deadzone).filter(|_| std::env::var_os("MACBOX_MOUSE_DEADZONE").is_none()).unwrap_or_else(Self::deadzone);
-            let vy = if settings.is_some_and(|s| s.invert_y) { -self.vy } else { self.vy };
-            mouse_velocity_stick(self.vx, vy, sensitivity, deadzone)
+            let [vx, mut vy] = self.velocity;
+            if settings.is_some_and(|s| s.invert_y) {
+                vy = -vy;
+            }
+            mouse_velocity_stick(vx, vy, sensitivity, deadzone)
         }
 
         fn reset_velocity(&mut self) {
-            self.vx = 0.0;
-            self.vy = 0.0;
+            self.velocity = [0.0; 2];
             self.last_poll = None;
         }
 
@@ -1695,8 +1704,8 @@ mod host {
         fn poll(&mut self) -> MouseInput {
             let settings = pc_keymap_enabled().then(controls::current);
             let settings = settings.as_deref();
-            let blocked = controls_ui::is_open() || (settings.is_some()
-                && (controls::pad_active() || settings.is_some_and(|s| s.mode == controls::Mode::Pad)));
+            let blocked = controls_ui::is_open()
+                || settings.is_some_and(|s| s.mode == controls::Mode::Pad);
             if !Self::enabled() {
                 return MouseInput::default();
             }
@@ -2779,6 +2788,72 @@ mod tests {
         assert_eq!(merged.right_trigger, 1.0);
         assert!((merged.right_x - 0.4).abs() < 1e-6);
         assert!((merged.right_y + 0.25).abs() < 1e-6);
+    }
+
+    #[test]
+    fn pc_mouse_reaches_aim_output_sooner_and_settles_after_motion() {
+        let dt = POLL.as_secs_f64();
+        let [pc, _] = smooth_mouse_velocity([0.0; 2], [4.0, 0.0], dt, true);
+        let [legacy, _] = smooth_mouse_velocity([0.0; 2], [4.0, 0.0], dt, false);
+        let (pc_aim, _) = mouse_velocity_stick(pc, 0.0, DEFAULT_PC_MOUSE_SENS, DEFAULT_MOUSE_DEADZONE);
+        let (legacy_aim, _) = mouse_velocity_stick(legacy, 0.0, 1.0, DEFAULT_MOUSE_DEADZONE);
+        assert!(pc_aim > legacy_aim + 0.15);
+
+        let [held, _] = smooth_mouse_velocity([pc, 0.0], [0.0; 2], dt, true);
+        assert!(held > 0.0 && held < pc);
+        let [settled, _] = smooth_mouse_velocity([held, 0.0], [0.0; 2], 0.1, true);
+        assert_eq!(settled, 0.0);
+    }
+
+    #[test]
+    fn keyboard_and_mouse_take_over_without_leaking_controller_aim() {
+        let (hub, host) = fake_with_keymap(true, true);
+        hub.state().mac = mac::latch_for_tests(1_000_000);
+        let physical = PadState {
+            buttons: RIGHT_STICK,
+            left_trigger: 0.85,
+            right_x: -0.7,
+            ..Default::default()
+        };
+        {
+            let mut host = host.lock().unwrap();
+            host.controls = Some(Arc::new(controls::Controls::parse("mode = auto")));
+            host.pads[0] = Some(physical);
+        }
+        let poll = || {
+            hub.poll();
+            let reading = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+            let state = pad(reading);
+            release(reading);
+            state
+        };
+        assert_eq!(poll(), physical);
+
+        let look = PadState { right_x: 0.45, ..Default::default() };
+        host.lock().unwrap().mouse = MouseInput {
+            captured: true,
+            dx: 1.0,
+            pad: look,
+            ..Default::default()
+        };
+        assert_eq!(poll(), look);
+
+        host.lock().unwrap().mouse = MouseInput::default();
+        assert_eq!(poll(), PadState::default(), "held controller input stays suppressed");
+        let changed = PadState { right_x: -1.0, ..physical };
+        host.lock().unwrap().pads[0] = Some(changed);
+        assert_eq!(poll(), changed, "a deliberate stick movement can retake control");
+
+        host.lock().unwrap().keys = vec![key(b'W')];
+        assert_eq!(poll(), PadState { left_y: 1.0, ..Default::default() });
+
+        {
+            let mut host = host.lock().unwrap();
+            host.controls = Some(Arc::new(controls::Controls::parse("mode = mnk")));
+            host.keys.clear();
+            host.pads[0] = Some(PadState { right_x: 1.0, ..physical });
+        }
+        assert_eq!(poll(), PadState::default(), "mouse and keyboard mode ignores the controller");
     }
 
     #[test]

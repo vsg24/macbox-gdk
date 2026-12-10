@@ -1027,7 +1027,15 @@ impl Mac {
         Some(latch.apply(pad, now, hold, limit))
     }
 
-    /// Drop trigger samples from the previous keyboard and mouse mapping.
+    /// Drop queued input from the previous physical or virtual pad.
+    pub(super) fn reset_stand_in(&mut self, now: u64) {
+        self.latches[FALLBACK] = Latch {
+            handed: now,
+            ..Latch::default()
+        };
+    }
+
+    /// Drop trigger samples from the previous seat's keyboard and mouse mapping.
     pub(super) fn reset_stand_in_triggers(&mut self, pad: PadState) {
         let latch = &mut self.latches[FALLBACK];
         let triggers = [pad.left_trigger, pad.right_trigger];

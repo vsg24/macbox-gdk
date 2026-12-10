@@ -4,12 +4,10 @@ use std::collections::BTreeMap;
 #[cfg(windows)]
 use std::path::PathBuf;
 #[cfg(windows)]
-use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(windows)]
 use std::sync::{Arc, LazyLock, RwLock};
 
 use super::{
-    A, B, DOWN, KeyState, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, MouseInput, PadState, RIGHT,
+    A, B, DOWN, KeyState, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, MouseInput, PADS, PadState, RIGHT,
     RIGHT_SHOULDER, RIGHT_STICK, Seat, UP, VIEW, X, Y,
 };
 
@@ -509,25 +507,46 @@ impl DragStick {
 }
 
 #[derive(Default)]
-pub(super) struct Handoff(Option<(usize, u64)>);
+pub(super) struct Handoff {
+    active: Option<(usize, u64)>,
+    previous: [Option<PadState>; PADS],
+}
 
 impl Handoff {
-    pub fn pad_active(&mut self, pads: &[Option<PadState>], now: u64) -> bool {
-        if let Some(slot) = pads.iter().position(|pad| {
-            pad.is_some_and(|pad| {
-                pad.buttons != 0
-                    || pad.left_trigger.max(pad.right_trigger) > 0.08
-                    || pad
-                        .left_x
-                        .hypot(pad.left_y)
-                        .max(pad.right_x.hypot(pad.right_y))
-                        > 0.18
-            })
-        }) {
-            self.0 = Some((slot, now));
+    pub fn pad_active(&mut self, pads: &[Option<PadState>; PADS], keyboard_mouse_active: bool, now: u64) -> bool {
+        let previous = std::mem::replace(&mut self.previous, *pads);
+        if keyboard_mouse_active {
+            self.active = None;
+            return false;
         }
-        self.0
-            .is_some_and(|(slot, when)| pads[slot].is_some() && now.saturating_sub(when) < 300_000)
+
+        // After a mouse or keyboard takeover, an unchanged held button, stick,
+        // or trigger must not reclaim control on the next poll.
+        if let Some(slot) = pads.iter().zip(previous).enumerate().find_map(|(slot, (pad, before))| {
+            let pad = (*pad)?;
+            let before = before.unwrap_or_default();
+            let continuing = self.active.is_some_and(|(active, _)| active == slot);
+            let trigger = |value: f32, old| {
+                value > 0.08 && (continuing || old <= 0.08 || value - old > 0.08)
+            };
+            let stick = |x: f32, y: f32, old_x: f32, old_y: f32| {
+                x.hypot(y) > 0.18
+                    && (continuing || old_x.hypot(old_y) <= 0.18 || (x - old_x).hypot(y - old_y) > 0.10)
+            };
+            let buttons = if continuing { pad.buttons } else { pad.buttons & !before.buttons };
+            (buttons != 0
+                || trigger(pad.left_trigger, before.left_trigger)
+                || trigger(pad.right_trigger, before.right_trigger)
+                || stick(pad.left_x, pad.left_y, before.left_x, before.left_y)
+                || stick(pad.right_x, pad.right_y, before.right_x, before.right_y))
+                .then_some(slot)
+        }) {
+            self.active = Some((slot, now));
+        }
+        self.active = self.active.filter(|&(slot, when)| {
+            pads[slot].is_some() && now.saturating_sub(when) < 300_000
+        });
+        self.active.is_some()
     }
 }
 
@@ -583,14 +602,6 @@ pub(super) fn load_text(text: &str) {
 }
 
 #[cfg(windows)]
-pub(super) static PAD_ACTIVE: AtomicBool = AtomicBool::new(false);
-
-#[cfg(windows)]
-pub(super) fn pad_active() -> bool {
-    PAD_ACTIVE.load(Ordering::Relaxed)
-}
-
-#[cfg(windows)]
 pub(super) fn template(profile: &str, previous: &str) -> String {
     use std::fmt::Write;
 
@@ -620,7 +631,7 @@ pub(super) fn template(profile: &str, previous: &str) -> String {
 #[cfg(windows)]
 const OPTIONS: &[(&str, &str)] = &[
     ("mode", "auto"),
-    ("mouse_sensitivity", "1.0"),
+    ("mouse_sensitivity", "1.5"),
     ("mouse_deadzone", "0.16"),
     ("invert_y", "0"),
     ("invert_wheel", "0"),
@@ -788,12 +799,16 @@ mod tests {
             left_x: 1.0,
             ..Default::default()
         });
-        let idle = Some(PadState::default());
-        assert!(handoff.pad_active(&[active], 0));
-        assert!(handoff.pad_active(&[idle], 299_999));
-        assert!(!handoff.pad_active(&[idle], 300_000));
-        assert!(handoff.pad_active(&[active], 400_000));
-        assert!(!handoff.pad_active(&[None], 400_001));
+        let mut pads = [None; PADS];
+        pads[0] = active;
+        assert!(handoff.pad_active(&pads, false, 0));
+        pads[0] = Some(PadState::default());
+        assert!(handoff.pad_active(&pads, false, 299_999));
+        assert!(!handoff.pad_active(&pads, false, 300_000));
+        pads[0] = active;
+        assert!(handoff.pad_active(&pads, false, 400_000));
+        pads[0] = None;
+        assert!(!handoff.pad_active(&pads, false, 400_001));
     }
 
     #[cfg(windows)]

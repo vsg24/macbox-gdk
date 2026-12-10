@@ -70,7 +70,7 @@ Paths & Caches:
 
 Input (Keyboard & Mouse):
   --keymap <pc|legacy>            Keyboard layout (default: pc — true PC gaming binds)
-  --mouse-sens <float>            Mouse look sensitivity multiplier (default: 1.0)
+  --mouse-sens <float>            Mouse look sensitivity multiplier (default: 1.5 for PC, 1.0 for legacy)
   --mouse-deadzone <float>        Right-stick deadzone compensation (default: 0.16)
   --no-steer-ramp                 Disable smooth analog steering ramp on A/D
 

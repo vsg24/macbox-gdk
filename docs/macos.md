@@ -94,7 +94,7 @@ This builds `target/metal/x86_64-unix/macbox_metal.so` and `target/metal/x86_64-
 | `MACBOX_WALK_PARTIAL=auto\|all\|<hashes>` | Opt-in partial wave64 walk opening for cross-lane reads when a full exact walk fails |
 | `MACBOX_TEXTURE_BACK=0\|1` | Copy GPU-written water height/displacement textures back to CPU memory so water physics works (`tools/macos/run.sh` defaults to `1`) |
 | `MACBOX_MOUSE_PAD=0\|1` | Native AppKit mouse-to-gamepad look (`Click window` to capture & hide cursor, `LMB` = RT, `RMB` = LT, `Scroll` = LB/RB, `Esc` / `F8` releases; default `1`) |
-| `MACBOX_MOUSE_SENS=<float>` | Mouse-to-right-stick sensitivity per delta unit (default `0.025`, range `0.001`–`1.0`) |
+| `MACBOX_MOUSE_SENS=<float>` | Mouse look sensitivity multiplier (default `1.5` for PC controls and `1.0` for legacy). Values below `0.1` use the older scale where `0.025` equals `1.0`. |
 | `MACBOX_KEYS=<spec>` | Timed key presses (`<sec>:<Key>[:<hold_sec>],...`, e.g. `16:Enter:0.4`) |
 | `MACBOX_LOG=<level>` | Log verbosity (`warn`, `info`, `debug`) |
 | `MACBOX_DIAGNOSTICS=1` | Build `tools/macos/run.sh` with the `diagnostics` Cargo feature |
@@ -123,8 +123,8 @@ The default `pc` keymap uses **Classic PC**. Choose **Modern PC** in **F10 → C
 
 **F10** opens the controls editor. Pick a preset or edit the bindings and mouse options, then choose **Save**. You can enter several keys separated by commas or use `none` to unbind an action. Binding changes create a Custom profile and take effect when saved. Import and export share the controls only. The launcher stores them in `~/.config/macbox-gdk/controls.ini` (or `$XDG_CONFIG_HOME/macbox-gdk/controls.ini`). Set `MACBOX_CONTROLS_FILE` to use a different file.
 
-- **Input modes.** `mode = auto` gives an active physical controller priority until it has been idle for 300 ms or disconnects. `mnk` keeps keyboard and mouse controls available with a controller attached. `pad` disables their gamepad mapping. `MACBOX_CONTROLS` overrides this setting.
-- **Mouse options.** Set `mouse_sensitivity`, `mouse_deadzone`, `invert_y`, and `invert_wheel`. The native Metal path uses AppKit relative motion and the Win32 path uses Raw Input. Short PC inputs are retained for the next gamepad poll for up to 100 ms.
+- **Input modes.** With `mode = auto`, moving the captured mouse or pressing a key takes over from the controller immediately. A new controller input can take over again. `mnk` uses only mouse and keyboard, and `pad` uses only the controller. `MACBOX_CONTROLS` overrides this setting.
+- **Mouse options.** Set `mouse_sensitivity`, `mouse_deadzone`, `invert_y`, and `invert_wheel`. The default PC sensitivity is `1.5`. MacBox uses AppKit relative motion on Metal and Raw Input on Win32. The game receives mouse look as a virtual right stick, so its own aim-assist rules still apply. Short PC button presses can be retained for up to 100 ms.
 - **Puzzle sticks.** Hold Mouse4 for left-stick drag or R/Mouse5 for right-stick drag. Move the mouse to position the stick, then release to center it. Rebind `left_stick_drag` and `right_stick_drag` or adjust `stick_drag_range`.
 - **Ground vehicles.** With the local build profile, W accelerates, S brakes or reverses, A/D steer, Space applies the handbrake, and Shift/Ctrl lean. G sounds the horn, Q opens the radio/vehicle menu, and H toggles headlights. Walking controls return automatically after leaving the seat. Set `keyboard_driving = 0` to use the usual PC mapping or `vehicle_auto_center = 0` to hold the vehicle camera where you move it.
 - **Aircraft.** In the pilot's seat, W/S control throttle, A/D control the rudder, I/K and Num8/Num5 change pitch, and J/L and Num4/Num6 roll. Num+/Num− are alternate throttle keys and Num7/Num9 are alternate rudder keys. Space/Num0 fire and G toggles landing gear. Set `flight_mouse = 1` for mouse pitch and roll.
