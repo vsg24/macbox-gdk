@@ -1,8 +1,10 @@
 # MacBox GDK
 
-Clean-room Xbox Series X|S (GDK) compatibility layer for Apple Silicon Macs and Windows. Combines a PE32+ loader, console runtime libraries (`xgameruntime`, `d3d12_xs`, `dstorage`, `GameInput`, `XMem`, `XAudio2`/`XMA`), an RDNA2-to-DXIL shader recompiler, and a native Apple Metal backend (`MACBOX_GPU=metal`).
+This MacBox GDK fork focuses on GTA 6 compatibility, performance, and controls on Apple Silicon Macs and Windows. It welcomes clean-room fixes and workarounds specific to the game.
 
-User-supplied, unencrypted executables only. This repository contains no game files, keys, screenshots, title-specific patches, or DRM bypasses.
+The Xbox Series X|S (GDK) compatibility layer combines a PE32+ loader, console runtime libraries (`xgameruntime`, `d3d12_xs`, `dstorage`, `GameInput`, `XMem`, `XAudio2`/`XMA`), an RDNA2-to-DXIL shader recompiler, and a native Apple Metal backend (`MACBOX_GPU=metal`).
+
+Use your own unencrypted executable. Keep game files, keys, screenshots, and DRM bypasses out of the repository and follow the [asset policy](docs/asset-policy.md).
 
 ## Quick Start (macOS Apple Silicon)
 

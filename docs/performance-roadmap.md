@@ -2,7 +2,7 @@
 
 This document tracks the current Metal / Apple Silicon performance bottlenecks, open PRs and issues, and the phased optimization plan for MacBox GDK. It is written so contributors can pick up any phase independently, avoid known regressions, and verify changes against a reproducible benchmark baseline.
 
-> **Contributor rule:** All code, tests, comments, and docs must remain strictly title-agnostic and comply with [asset-policy.md](asset-policy.md) and [CONTRIBUTING.md](../CONTRIBUTING.md). Never add commercial title names, hardcoded shader hashes, captures, or media links.
+> This fork welcomes clean-room performance and stability fixes specific to GTA 6. Follow the [asset policy](asset-policy.md) and [contribution guidelines](../CONTRIBUTING.md).
 
 ---
 
