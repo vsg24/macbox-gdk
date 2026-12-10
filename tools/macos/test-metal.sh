@@ -16,10 +16,8 @@ if [ -z "${WINE:-}" ]; then
 fi
 WINE=${WINE:-$(command -v wine || true)}
 [ -x "$WINE" ] || { echo "Set WINE to a Wine executable." >&2; exit 1; }
-# Wine runs each program as this loader; unsigned, MetalFX temporal cannot run.
-loader="$(dirname "$WINE")/../lib/wine/x86_64-unix/wine"
-if [ -f "$loader" ] && ! codesign --verify "$loader" 2> /dev/null; then
-    echo "Wine's loader ($loader) has no valid code signature, so MetalFX temporal upscaling cannot run. Run ./setup.sh to sign it." >&2
+if ! sh tools/macos/wine-signing.sh --verify "$WINE"; then
+    echo "MetalFX temporal upscaling requires valid Wine launcher signatures. Run ./setup.sh for a MacBox-managed Wine build." >&2
     exit 1
 fi
 resources="$(dirname "$WINE")/../lib/external/D3DMetal.framework/Versions/A/Resources"

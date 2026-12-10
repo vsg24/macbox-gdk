@@ -9,7 +9,7 @@ Run `./setup.sh` from the repository root on macOS 15+ (Apple Silicon):
 2. Installs the pinned Rust toolchain and `x86_64-pc-windows-gnullvm` target.
 3. Builds x86_64 dependencies (`tools/macos/build-deps.sh`) and patched CrossOver Wine (`tools/macos/build-crossover-wine.sh`) with SDL2 controller support and the compatibility patches in `tools/macos/patches/` (virtual-memory fixes, `NtQueryDirectoryObject` restart-byte fix, skipping the WASAPI CoreAudio event timer for polling streams, following the macOS default audio output device on live device switches, and bounds-checking long DWARF symbol names in `dbghelp.dll`).
 4. Extracts `D3DMetal.framework` (and `libmetalirconverter.dylib`) from Apple's Game Porting Toolkit `.dmg`.
-5. Signs Wine's loader (`bin/wine` and `lib/wine/x86_64-unix/wine`) ad hoc, because MetalFX temporal upscaling needs a process with a valid code signature.
+5. Signs Wine's launchers ad hoc, including the preloader when present, because MetalFX temporal upscaling needs a process with a valid code signature. The macOS launcher also repairs missing signatures on MacBox-managed Wine builds.
 6. Builds `gdk-run.exe`.
 
 To verify the CoreAudio timer patch, run `tools/macos/tests/coreaudio-event-timer.sh`
@@ -150,7 +150,7 @@ cargo xtask policy
 tools/macos/test-metal.sh
 ```
 
-The Metal test runner requires the local bridge, Wine, a shader compiler and Apple's Metal Shader Converter. It checks the full test count and reports missing hardware cases as failures. Set `WINE` for a custom Wine build; its `lib/wine/x86_64-unix/wine` loader must have a valid code signature (an ad hoc one, `codesign -f -s -`, is enough), or the runner stops. For a separately installed toolkit, set `DXC_LIB` and `MACBOX_MSC_LIB` to its compiler and converter libraries.
+The Metal test runner requires the local bridge, Wine, a shader compiler and Apple's Metal Shader Converter. It checks the full test count and reports missing hardware cases as failures. Set `WINE` for a custom Wine build. Its launchers, including the preloader when present, need valid code signatures. An ad hoc signature with `codesign -f -s -` is enough. For a separately installed toolkit, set `DXC_LIB` and `MACBOX_MSC_LIB` to its compiler and converter libraries.
 
 To check Wine's NT object-directory enumeration under Rosetta, run the synthetic probe:
 

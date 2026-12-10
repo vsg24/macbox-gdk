@@ -53,6 +53,15 @@ fi
 # Default to the native Metal backend and auto-wire its Unix/PE bridge + MSC.
 d MACBOX_GPU metal
 if [ "$MACBOX_GPU" = metal ]; then
+    # Repair signatures on Wine builds managed by MacBox after an update.
+    # For other Wine installations, report the issue without modifying them.
+    signing_mode=--verify
+    if [ -f "$WINE_LIB/../.macbox-patches" ]; then
+        signing_mode=--sign
+    fi
+    if ! sh tools/macos/wine-signing.sh "$signing_mode" "$WINE"; then
+        echo "MetalFX temporal upscaling may fall back to spatial." >&2
+    fi
     BRIDGE="$ROOT/target/metal"
     STUB="$BRIDGE/x86_64-windows/macbox_metal.dll"
     UNIX_SO="$BRIDGE/x86_64-unix/macbox_metal.so"

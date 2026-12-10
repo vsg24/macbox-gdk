@@ -117,18 +117,11 @@ else
   trap - EXIT
 fi
 
-# Wine runs every Windows program as its loader, lib/wine/x86_64-unix/wine,
-# through a link named after the .exe. macOS services that check their
-# caller, such as the Neural Engine behind MetalFX temporal upscaling, refuse
-# a process without a valid code signature, and a source build of Wine is
-# unsigned. An ad hoc signature is enough. Signing replaces the file, so Wine
-# makes fresh links to it. Checked on every run, as installs that are already
-# up to date are never rebuilt.
-for loader in "$WINE_DIR/bin/wine" "$WINE_DIR/lib/wine/x86_64-unix/wine"; do
-  codesign --verify "$loader" 2> /dev/null && continue
-  say "signing ${loader#$WINE_DIR/}"
-  codesign -f -s - "$loader" > /dev/null || die "could not sign $loader (codesign's message is above). Run ./setup.sh again once that's fixed"
-done
+# Wine can run a Windows program through a named link to the loader or
+# preloader. An ad hoc signature is enough for the native MetalFX scaler.
+say "checking Wine's launcher signatures"
+sh tools/macos/wine-signing.sh --sign "$WINE_DIR/bin/wine" ||
+  die "could not sign Wine's launchers. Run ./setup.sh again once that's fixed"
 
 # 7. Native Metal bridge and MacBox itself.
 say "building the native Metal bridge"
